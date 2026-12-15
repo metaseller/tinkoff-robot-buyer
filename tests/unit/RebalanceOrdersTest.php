@@ -15,12 +15,16 @@ use PHPUnit\Framework\TestCase;
 use Tinkoff\Invest\V1\Bond;
 use Tinkoff\Invest\V1\CancelOrderRequest;
 use Tinkoff\Invest\V1\CancelOrderResponse;
+use Tinkoff\Invest\V1\Etf;
 use Tinkoff\Invest\V1\GetOrdersResponse;
 use Tinkoff\Invest\V1\MoneyValue;
+use Tinkoff\Invest\V1\OrderDirection;
 use Tinkoff\Invest\V1\OrderExecutionReportStatus;
 use Tinkoff\Invest\V1\OrdersServiceClient;
 use Tinkoff\Invest\V1\OrderState;
+use Tinkoff\Invest\V1\OrderType;
 use Tinkoff\Invest\V1\PortfolioPosition;
+use Tinkoff\Invest\V1\PortfolioResponse;
 use Tinkoff\Invest\V1\PostOrderRequest;
 use Tinkoff\Invest\V1\PostOrderResponse;
 use Tinkoff\Invest\V1\SecurityTradingStatus;
@@ -65,6 +69,254 @@ final class RebalanceOrdersTest extends TestCase
     }
 
     /**
+     * Возвращает варианты переоценки лимитной заявки в форсированном окне.
+     *
+     * @return array<string, array{string, bool, int, bool, bool, int}> Тип инструмента, принадлежность, цена, статус после отмены, ожидаемая отмена и объём новой заявки
+     */
+    public static function forceRepricingCases(): array
+    {
+        return [
+            'stale own share order is cancelled and replaced' => ['share', true, 100, false, true, 8],
+            'stale own bond order is replaced using the settlement currency' => ['bond', true, 100, false, true, 8],
+            'order still active after cancellation is not duplicated' => ['share', true, 100, true, true, 0],
+            'order already at the ask keeps its place' => ['share', true, 102, false, false, 0],
+            'manual order stays active' => ['share', false, 100, false, false, 0],
+        ];
+    }
+
+    /**
+     * Возвращает варианты пополнения свободных средств после продажи фонда.
+     *
+     * @return array<string, array{float, int}> Рубли после продажи фонда и объём покупки акции
+     */
+    public static function fundingAfterEtfSale(): array
+    {
+        return [
+            'fresh ask and only enough cash for one lot' => [205.0, 1],
+            'sale has not freed any cash yet' => [0.0, 0],
+        ];
+    }
+
+    /**
+     * Проверяет переоценку собственной заявки с учётом новых сделок и оставшихся активных заявок.
+     *
+     * @dataProvider forceRepricingCases
+     *
+     * @param string $type Тип инструмента
+     * @param bool $owned Принадлежность заявки стратегии
+     * @param int $order_price Активная цена в валюте расчётов
+     * @param bool $still_active Заявка видна в GetOrders после запроса на отмену
+     * @param bool $cancelled Нужна отмена старой заявки
+     * @param int $expected_lots Количество лотов в новой заявке
+     */
+    #[DataProvider('forceRepricingCases')]
+    public function testForceWindowRepricesOnlyStaleOwnOrders(
+        string $type,
+        bool $owned,
+        int $order_price,
+        bool $still_active,
+        bool $cancelled,
+        int $expected_lots
+    ): void
+    {
+        $account = TIAccount::create('test-account');
+        $strategy = 'force-repricing';
+        $mode = $type === 'bond' ? RebalanceController::MODE_AUTO_BUY_BONDS : RebalanceController::MODE_AUTO_BUY_SHARES;
+        $instrument = $this->buyableInstrument('A', $type);
+        $order_id = 'force-old-order';
+        $cancelled_by_broker = false;
+        $active_order = (new OrderState())
+            ->setOrderId($order_id)
+            ->setFigi($instrument->getFigi())
+            ->setLotsRequested(3)
+            ->setLotsExecuted(1)
+            ->setDirection(OrderDirection::ORDER_DIRECTION_BUY)
+            ->setOrderType(OrderType::ORDER_TYPE_LIMIT)
+            ->setInitialSecurityPrice((new MoneyValue())->setUnits($order_price)->setCurrency('rub'))
+            ->setExecutionReportStatus(OrderExecutionReportStatus::EXECUTION_REPORT_STATUS_PARTIALLYFILL)
+        ;
+
+        $instruments = $this->createStub(InstrumentsProvider::class);
+        $instruments->method($type . 'ByTicker')->willReturn($instrument);
+        $market = $this->createStub(MarketDataProvider::class);
+        $market->method('getOrderbookTopPrices')->willReturnCallback(
+            static function (Bond|Share $item) use (&$cancelled_by_broker): array {
+                $ask = $cancelled_by_broker ? 103 : 102;
+
+                return ['ask' => QuotationHelper::toQuotation($item instanceof Bond ? $ask / 10 : $ask)];
+            }
+        );
+        $portfolio = $this->createStub(PortfolioProvider::class);
+        $portfolio->method('getPortfolioMoney')->willReturnCallback(
+            static function () use (&$cancelled_by_broker): array {
+                return ['rub' => ['available' => Price::createFromDecimal($cancelled_by_broker ? 950 : 850)]];
+            }
+        );
+        $portfolio->method('getPortfolioPositions')->willReturnCallback(
+            static function () use ($instrument, &$cancelled_by_broker): array {
+                $position = (new PortfolioPosition())
+                    ->setFigi($instrument->getFigi())
+                    ->setQuantity(QuotationHelper::toQuotation($cancelled_by_broker ? 2 : 1))
+                ;
+
+                return [$position];
+            }
+        );
+
+        $orders = $this->getMockBuilder(OrdersServiceClient::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['GetOrders', 'CancelOrder', 'PostOrder'])
+            ->getMock()
+        ;
+        $orders->expects($cancelled ? static::exactly(2) : static::once())
+            ->method('GetOrders')
+            ->willReturnCallback(function () use (&$cancelled_by_broker, $still_active, $active_order): UnaryCall {
+                $active_orders = !$cancelled_by_broker || $still_active ? [$active_order] : [];
+
+                return $this->brokerCall((new GetOrdersResponse())->setOrders($active_orders));
+            })
+        ;
+        $orders->expects($cancelled ? static::once() : static::never())
+            ->method('CancelOrder')
+            ->willReturnCallback(function (CancelOrderRequest $request) use ($order_id, &$cancelled_by_broker): UnaryCall {
+                static::assertSame($order_id, $request->getOrderId());
+                $cancelled_by_broker = true;
+
+                return $this->brokerCall(new CancelOrderResponse());
+            })
+        ;
+        $orders->expects($expected_lots > 0 ? static::once() : static::never())
+            ->method('PostOrder')
+            ->willReturnCallback(function (PostOrderRequest $request) use ($instrument, $expected_lots): UnaryCall {
+                static::assertSame($instrument->getFigi(), $request->getInstrumentId());
+                static::assertSame($expected_lots, $request->getQuantity());
+                static::assertSame(103.0, QuotationHelper::toDecimal($request->getPrice()));
+
+                return $this->brokerCall($this->acceptedOrder('force-new-order'));
+            })
+        ;
+
+        $cache = Yii::$app->cache;
+        $cache->flush();
+
+        try {
+            if ($owned) {
+                $remember_order = new ReflectionMethod(RebalanceController::class, 'rememberBuyOrder');
+                $remember_order->invoke(null, $account, $strategy, $mode, $type, $instrument, 3, $order_id);
+            }
+
+            $this->withBroker($orders, $instruments, $market, $portfolio, static function (RebalanceOrderProbe $controller) use (
+                $account,
+                $strategy,
+                $mode,
+                $type,
+                $cancelled
+            ): void {
+                $controller->buy($account, $strategy, $mode, $type, ['A' => 10], true);
+
+                static::assertSame((int) $cancelled, $controller->pauses);
+            });
+        } finally {
+            $cache->flush();
+        }
+    }
+
+    /**
+     * Проверяет новый лимит и количество лотов после продажи денежного фонда.
+     *
+     * @dataProvider fundingAfterEtfSale
+     *
+     * @param float $cash_after_sale Свободные рубли после паузы
+     * @param int $expected_lots Ожидаемый объём покупки акции
+     */
+    #[DataProvider('fundingAfterEtfSale')]
+    public function testForceBuyReadsFreshAskAndCashAfterEtfSale(float $cash_after_sale, int $expected_lots): void
+    {
+        $account = TIAccount::create('test-account');
+        $share = $this->buyableInstrument('A');
+        $etf = (new Etf())
+            ->setTicker('PARK')
+            ->setFigi('FORCE-FIGI-ETF')
+            ->setLot(1)
+            ->setMinPriceIncrement(QuotationHelper::toQuotation(0.01))
+            ->setTradingStatus(SecurityTradingStatus::SECURITY_TRADING_STATUS_NORMAL_TRADING)
+            ->setApiTradeAvailableFlag(true)
+            ->setSellAvailableFlag(true)
+        ;
+        $sale_sent = false;
+        $instruments = $this->createStub(InstrumentsProvider::class);
+        $instruments->method('shareByTicker')->willReturn($share);
+        $instruments->method('etfByTicker')->willReturn($etf);
+
+        $market = $this->createStub(MarketDataProvider::class);
+        $market->method('getOrderbookTopPrices')->willReturnCallback(
+            static function (Share|Etf $instrument) use (&$sale_sent): array {
+                return $instrument instanceof Etf
+                    ? ['bid' => QuotationHelper::toQuotation(360)]
+                    : ['ask' => QuotationHelper::toQuotation($sale_sent ? 110 : 100)];
+            }
+        );
+        $portfolio = $this->createStub(PortfolioProvider::class);
+        $portfolio->method('getPortfolioMoney')->willReturnCallback(
+            static function () use (&$sale_sent, $cash_after_sale): array {
+                return ['rub' => ['available' => Price::createFromDecimal($sale_sent ? $cash_after_sale : 0)]];
+            }
+        );
+        $portfolio->method('getPortfolioPositions')->willReturn([]);
+        $etf_position = (new PortfolioPosition())
+            ->setFigi($etf->getFigi())
+            ->setQuantity(QuotationHelper::toQuotation(1))
+            ->setCurrentPrice((new MoneyValue())->setUnits(360)->setCurrency('rub'))
+        ;
+        $portfolio->method('getPortfolio')->willReturn((new PortfolioResponse())->setPositions([$etf_position]));
+
+        $orders = $this->getMockBuilder(OrdersServiceClient::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['GetOrders', 'CancelOrder', 'PostOrder'])
+            ->getMock()
+        ;
+        $orders->expects(static::once())->method('GetOrders')->willReturn($this->brokerCall(new GetOrdersResponse()));
+        $orders->expects(static::never())->method('CancelOrder');
+        $submitted = [];
+        $orders->expects(static::exactly($expected_lots > 0 ? 2 : 1))
+            ->method('PostOrder')
+            ->willReturnCallback(function (PostOrderRequest $request) use (&$sale_sent, &$submitted): UnaryCall {
+                $submitted[] = [$request->getInstrumentId(), $request->getDirection(), $request->getQuantity(), QuotationHelper::toDecimal($request->getPrice())];
+
+                if ($request->getDirection() === OrderDirection::ORDER_DIRECTION_SELL) {
+                    $sale_sent = true;
+                }
+
+                return $this->brokerCall($this->acceptedOrder('funding-order-' . count($submitted)));
+            })
+        ;
+
+        $expected = [[$etf->getFigi(), OrderDirection::ORDER_DIRECTION_SELL, 1, 360.0]];
+
+        if ($expected_lots > 0) {
+            $expected[] = [$share->getFigi(), OrderDirection::ORDER_DIRECTION_BUY, $expected_lots, 110.0];
+        }
+
+        $cache = Yii::$app->cache;
+        $cache->flush();
+
+        try {
+            $this->withBroker($orders, $instruments, $market, $portfolio, static function (RebalanceOrderProbe $controller) use (
+                $account,
+                $expected,
+                &$submitted
+            ): void {
+                $controller->buy($account, 'force-etf', RebalanceController::MODE_AUTO_BUY_SHARES, 'share', ['A' => 3], true, 'PARK');
+
+                static::assertSame(1, $controller->pauses);
+                static::assertSame($expected, $submitted);
+            });
+        } finally {
+            $cache->flush();
+        }
+    }
+
+    /**
      * Проверяет количество бумаг, переданных брокеру при докупке до цели.
      *
      * @dataProvider shareTargetCases
@@ -87,8 +339,8 @@ final class RebalanceOrdersTest extends TestCase
         $account = TIAccount::create('test-account');
         $strategy = 'share-target-cap';
         $mode = RebalanceController::MODE_AUTO_BUY_SHARES;
-        $share_a = $this->shareInstrument('A');
-        $share_b = $this->shareInstrument('B');
+        $share_a = $this->buyableInstrument('A');
+        $share_b = $this->buyableInstrument('B');
         $instruments = $this->createStub(InstrumentsProvider::class);
         $instruments->method('shareByTicker')->willReturnCallback(
             static fn (string $ticker): Share => ['A' => $share_a, 'B' => $share_b][$ticker]
@@ -447,15 +699,22 @@ final class RebalanceOrdersTest extends TestCase
     }
 
     /**
-     * Создаёт доступную к покупке акцию с лотом в одну бумагу.
+     * Создаёт доступный к покупке инструмент с лотом в одну бумагу.
      *
-     * @param string $ticker Тикер тестовой акции
+     * @param string $ticker Тикер тестового инструмента
+     * @param string $type Тип инструмента
      *
-     * @return Share Акция с уникальным FIGI
+     * @return Bond|Share Инструмент с уникальным FIGI
      */
-    protected function shareInstrument(string $ticker): Share
+    protected function buyableInstrument(string $ticker, string $type = 'share'): Bond|Share
     {
-        return (new Share())
+        $nominal = (new MoneyValue())
+            ->setUnits(1000)
+            ->setCurrency('rub')
+        ;
+        $instrument = $type === 'bond' ? (new Bond())->setNominal($nominal) : new Share();
+
+        return $instrument
             ->setTicker($ticker)
             ->setFigi('LIMIT-FIGI-' . $ticker)
             ->setLot(1)
@@ -463,6 +722,21 @@ final class RebalanceOrdersTest extends TestCase
             ->setTradingStatus(SecurityTradingStatus::SECURITY_TRADING_STATUS_NORMAL_TRADING)
             ->setApiTradeAvailableFlag(true)
             ->setBuyAvailableFlag(true)
+        ;
+    }
+
+    /**
+     * Возвращает ответ брокера об успешном выставлении заявки.
+     *
+     * @param string $order_id Биржевой идентификатор
+     *
+     * @return PostOrderResponse Ответ об активной заявке
+     */
+    protected function acceptedOrder(string $order_id): PostOrderResponse
+    {
+        return (new PostOrderResponse())
+            ->setOrderId($order_id)
+            ->setExecutionReportStatus(OrderExecutionReportStatus::EXECUTION_REPORT_STATUS_NEW)
         ;
     }
 
@@ -500,6 +774,11 @@ final class RebalanceOrderProbe extends RebalanceController
     public int $pauses = 0;
 
     /**
+     * @var bool Признак форсированного окна в текущем сценарии
+     */
+    protected static bool $forceBuy = false;
+
+    /**
      * Запускает один цикл по заданным целевым позициям.
      *
      * @param TIAccount $account Тестовый брокерский счёт
@@ -507,10 +786,26 @@ final class RebalanceOrderProbe extends RebalanceController
      * @param string $mode Ветка стратегии
      * @param string $type Тип инструмента
      * @param array<string, int> $targets Целевое количество бумаг по тикерам
+     * @param bool $force_buy Признак форсированного окна
+     * @param string|null $parking_ticker Тикер денежного фонда
      */
-    public function buy(TIAccount $account, string $strategy, string $mode, string $type, array $targets): void
+    public function buy(
+        TIAccount $account,
+        string $strategy,
+        string $mode,
+        string $type,
+        array $targets,
+        bool $force_buy = false,
+        ?string $parking_ticker = null
+    ): void
     {
-        $this->processBuyIteration($account, $strategy, $mode, $type, $targets, null);
+        static::$forceBuy = $force_buy;
+
+        try {
+            $this->processBuyIteration($account, $strategy, $mode, $type, $targets, $parking_ticker);
+        } finally {
+            static::$forceBuy = false;
+        }
     }
 
     /**
@@ -526,6 +821,6 @@ final class RebalanceOrderProbe extends RebalanceController
      */
     protected static function strategyWorkType(): array
     {
-        return [true, false];
+        return [!static::$forceBuy, static::$forceBuy];
     }
 }

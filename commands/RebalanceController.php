@@ -22,8 +22,10 @@ use Tinkoff\Invest\V1\Etf;
 use Tinkoff\Invest\V1\CancelOrderRequest;
 use Tinkoff\Invest\V1\GetOrdersRequest;
 use Tinkoff\Invest\V1\GetOrdersResponse;
+use Tinkoff\Invest\V1\OrderDirection;
 use Tinkoff\Invest\V1\OrderExecutionReportStatus;
 use Tinkoff\Invest\V1\OrderState;
+use Tinkoff\Invest\V1\OrderType;
 use Tinkoff\Invest\V1\PortfolioPosition;
 use Tinkoff\Invest\V1\PortfolioResponse;
 use Tinkoff\Invest\V1\Quotation;
@@ -949,27 +951,11 @@ class RebalanceController extends BaseController
             return;
         }
 
-        // Инструмент снятой заявки можно будет заново рассмотреть в следующем цикле.
-        // В текущем цикле освободившиеся деньги идут на задание, ради которого сняли заявку.
-        $active_figis = [];
-
-        foreach ($active_orders as $order) {
-            $active_figis[$order->getFigi()] = true;
-        }
-
-        $base_tasks = array_filter($base_tasks, static function (array $task) use ($active_figis): bool {
-            return !isset($active_figis[$task['instrument']->getFigi()]);
-        });
-
-        if (!$base_tasks) {
-            echo 'Tasks already have active orders' . PHP_EOL;
-
-            return;
-        }
-
+        $available_tasks = static::tasksWithoutActiveOrders($base_tasks, $active_orders);
         $money_etf = $parking_ticker
             ? TIServices::instruments($account->profile)->etfByTicker($parking_ticker)
             : null;
+        $repricing_attempted = false;
 
         while (true) {
             [$economy_buy, $force_buy] = static::strategyWorkType();
@@ -980,14 +966,61 @@ class RebalanceController extends BaseController
                 return;
             }
 
+            if ($repricing_attempted && !$force_buy) {
+                return;
+            }
+
+            $can_reprice = $force_buy && !$repricing_attempted && $orders_to_cancel;
+
+            if (!$available_tasks && !$can_reprice) {
+                echo 'Tasks already have active orders' . PHP_EOL;
+
+                return;
+            }
+
             [$cash, , $etf_price, $etf_quantity] = static::portfolioMoneyTotal($account->accountId, 'rub', $money_etf);
-            $tasks = static::remainingBuyTasks($account, $type, $base_tasks);
-            [$purchase, $needs_money] = static::findPurchase($account, $tasks, $economy_buy, $cash, $money_etf, $etf_price, $etf_quantity);
+            $tasks = static::remainingBuyTasks($account, $type, $can_reprice ? $base_tasks : $available_tasks);
+            [$purchase, $needs_money] = static::findPurchase(
+                $account,
+                array_intersect_key($tasks, $available_tasks),
+                $economy_buy,
+                $cash,
+                $money_etf,
+                $etf_price,
+                $etf_quantity
+            );
 
             if ($purchase) {
                 $this->submitStrategyPurchase($account, $strategy_alias, $mode, $type, $purchase, $money_etf);
 
                 return;
+            }
+
+            if ($can_reprice) {
+                $replacement = static::findOrderToReprice(
+                    $account,
+                    array_diff_key($tasks, $available_tasks),
+                    $active_orders,
+                    $orders_to_cancel,
+                    $cash,
+                    $money_etf,
+                    $etf_price,
+                    $etf_quantity
+                );
+
+                if ($replacement) {
+                    $this->cancelBuyOrder($account, $replacement['order']);
+
+                    $active_orders = static::getActiveOrders($account);
+                    static::syncBuyOrderRegistry($account, $strategy_alias, $active_orders);
+
+                    $ticker = $replacement['ticker'];
+                    $available_tasks = static::tasksWithoutActiveOrders([$ticker => $base_tasks[$ticker]], $active_orders);
+                    $repricing_attempted = true;
+                    $orders_to_cancel = [];
+
+                    continue;
+                }
             }
 
             if (!$needs_money) {
@@ -1013,7 +1046,7 @@ class RebalanceController extends BaseController
      * @param string $strategy_alias Алиас стратегии
      * @param string $mode Ветка стратегии
      * @param string $type Тип инструмента, <code>bond</code> или <code>share</code>
-     * @param array{instrument: Bond|Share, price: Quotation, lots: int, etf_lots: int} $purchase Параметры покупки с ценой в валюте расчётов
+     * @param array{instrument: Bond|Share, limit: int, price: Quotation, lots: int, etf_lots: int} $purchase Параметры покупки с ценой в валюте расчётов
      * @param Etf|null $money_etf Денежный фонд для пополнения свободных средств
      *
      * @throws Throwable
@@ -1028,6 +1061,8 @@ class RebalanceController extends BaseController
     ): void
     {
         $instrument = $purchase['instrument'];
+        $lots = $purchase['lots'];
+        $price = $purchase['price'];
 
         if ($money_etf && $purchase['etf_lots'] > 0) {
             $this->sellTaskLogic($account->accountId, 'etf', $money_etf->getTicker(), $purchase['etf_lots']);
@@ -1038,10 +1073,23 @@ class RebalanceController extends BaseController
             if (!$economy_buy && !$force_buy) {
                 return;
             }
+
+            [$cash] = static::portfolioMoneyTotal($account->accountId);
+            $tasks = static::remainingBuyTasks($account, $type, [
+                $instrument->getTicker() => ['instrument' => $instrument, 'limit' => $purchase['limit']],
+            ]);
+            [$updated_purchase] = static::findPurchase($account, $tasks, $economy_buy, $cash, null, 0, 0);
+
+            if (!$updated_purchase) {
+                echo 'Purchase skipped after refreshing cash and quotes' . PHP_EOL;
+
+                return;
+            }
+
+            $lots = min($lots, $updated_purchase['lots']);
+            $price = $updated_purchase['price'];
         }
 
-        $lots = $purchase['lots'];
-        $price = $purchase['price'];
         $response = static::postBuyOrder($account, $instrument, $lots, $price);
         $order_id = $response?->getOrderId();
 
@@ -1564,6 +1612,109 @@ class RebalanceController extends BaseController
     }
 
     /**
+     * Оставляет задания по инструментам без активных заявок на счёте.
+     *
+     * @param array<string, array{instrument: Bond|Share, limit: int}> $tasks Задания по тикерам
+     * @param OrderState[] $active_orders Активные заявки брокера
+     *
+     * @return array<string, array{instrument: Bond|Share, limit: int}> Задания, по которым можно выставить покупку
+     */
+    protected static function tasksWithoutActiveOrders(array $tasks, array $active_orders): array
+    {
+        $active_figis = [];
+
+        foreach ($active_orders as $order) {
+            $active_figis[$order->getFigi()] = true;
+        }
+
+        return array_filter($tasks, static function (array $task) use ($active_figis): bool {
+            return !isset($active_figis[$task['instrument']->getFigi()]);
+        });
+    }
+
+    /**
+     * Подбирает наиболее старую заявку стратегии с лимитом ниже текущего ask.
+     *
+     * Сумма, которая может освободиться при отмене, оценивается по неисполненным лотам этой заявки.
+     *
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param array<string, array{instrument: Bond|Share, limit: int, remaining_lots: int}> $tasks Задания с активными заявками
+     * @param OrderState[] $active_orders Активные заявки брокера
+     * @param array $owned_orders Записи активных заявок стратегии от старых к новым
+     * @param float $cash Свободные рубли на счёте
+     * @param Etf|null $money_etf Денежный фонд
+     * @param float $etf_price Оценка стоимости одного пая фонда за вычетом комиссии
+     * @param float $etf_quantity Количество паёв в портфеле
+     *
+     * @return array{ticker: string, order: array}|null Заявка для отмены и тикер для повторной покупки
+     *
+     * @throws Throwable
+     */
+    protected static function findOrderToReprice(
+        TIAccount $account,
+        array $tasks,
+        array $active_orders,
+        array $owned_orders,
+        float $cash,
+        ?Etf $money_etf,
+        float $etf_price,
+        float $etf_quantity
+    ): ?array
+    {
+        $tickers = [];
+
+        foreach ($tasks as $ticker => $task) {
+            $tickers[$task['instrument']->getFigi()] = $ticker;
+        }
+
+        $orders_by_id = [];
+        $order_count = [];
+
+        foreach ($active_orders as $order) {
+            $figi = $order->getFigi();
+            $orders_by_id[$order->getOrderId()] = $order;
+            $order_count[$figi] = ($order_count[$figi] ?? 0) + 1;
+        }
+
+        foreach ($owned_orders as $record) {
+            $order = $orders_by_id[$record['order_id']];
+            $figi = $order->getFigi();
+
+            if (!isset($tickers[$figi]) || $order_count[$figi] !== 1
+                || $order->getDirection() !== OrderDirection::ORDER_DIRECTION_BUY
+                || $order->getOrderType() !== OrderType::ORDER_TYPE_LIMIT) {
+                continue;
+            }
+
+            $limit_price = $order->getInitialSecurityPrice();
+            $remaining_lots = (int) $order->getLotsRequested() - (int) $order->getLotsExecuted();
+
+            if (!$limit_price || QuotationHelper::toInteger($limit_price) <= 0 || $remaining_lots <= 0) {
+                continue;
+            }
+
+            $ticker = $tickers[$figi];
+            $instrument = $tasks[$ticker]['instrument'];
+            $reserved = $remaining_lots * static::buyLotCost($instrument, QuotationHelper::toDecimal($limit_price));
+            [$purchase] = static::findPurchase(
+                $account,
+                [$tasks[$ticker]],
+                false,
+                $cash + $reserved,
+                $money_etf,
+                $etf_price,
+                $etf_quantity
+            );
+
+            if ($purchase && QuotationHelper::toInteger($limit_price) < QuotationHelper::toInteger($purchase['price'])) {
+                return ['ticker' => $ticker, 'order' => $record];
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Подбирает одну покупку, предпочитая инструменты, доступные за свободные рубли.
      *
      * Цена заявки указывается в валюте расчётов. Для облигаций котировка стакана переводится из пунктов.
@@ -1576,7 +1727,7 @@ class RebalanceController extends BaseController
      * @param float $etf_price Оценка стоимости одного пая фонда за вычетом комиссии
      * @param float $etf_quantity Количество паёв в портфеле
      *
-     * @return array{0: array{instrument: Bond|Share, price: Quotation, lots: int, etf_lots: int}|null, 1: bool} Покупка и признак нехватки средств
+     * @return array{0: array{instrument: Bond|Share, limit: int, price: Quotation, lots: int, etf_lots: int}|null, 1: bool} Покупка и признак нехватки средств
      *
      * @throws Throwable
      */
@@ -1621,10 +1772,7 @@ class RebalanceController extends BaseController
                 continue;
             }
 
-            $aci = $instrument instanceof Bond ? $instrument->getAciValue() : null;
-            $lot_cost = ($unit_price * (1 + static::COMMISSION) + ($aci ? QuotationHelper::toDecimal($aci) : 0))
-                * $instrument->getLot();
-
+            $lot_cost = static::buyLotCost($instrument, $unit_price);
             $buy_lots = min($task['remaining_lots'], (int) floor($available_money / $lot_cost));
 
             if ($buy_lots <= 0) {
@@ -1638,6 +1786,7 @@ class RebalanceController extends BaseController
                 : 0;
             $purchase = [
                 'instrument' => $instrument,
+                'limit' => $task['limit'],
                 'price' => $price,
                 'lots' => $buy_lots,
                 'etf_lots' => $etf_lots,
@@ -1651,6 +1800,21 @@ class RebalanceController extends BaseController
         }
 
         return [$etf_purchase, $needs_money];
+    }
+
+    /**
+     * Рассчитывает стоимость покупки лота с комиссией и НКД облигации.
+     *
+     * @param Bond|Share $instrument Покупаемый инструмент
+     * @param float $unit_price Цена одной бумаги в валюте расчётов
+     *
+     * @return float Оценка полной стоимости одного лота
+     */
+    protected static function buyLotCost(Bond|Share $instrument, float $unit_price): float
+    {
+        $aci = $instrument instanceof Bond ? $instrument->getAciValue() : null;
+
+        return ($unit_price * (1 + static::COMMISSION) + ($aci ? QuotationHelper::toDecimal($aci) : 0)) * $instrument->getLot();
     }
 
     /**
