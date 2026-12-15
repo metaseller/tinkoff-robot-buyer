@@ -1371,7 +1371,7 @@ class RebalanceController extends BaseController
             if ($balance_shares_percentage) {
                 if ($optimal_limit_for_shares >= ($portfolios_data[$target_account_alias]['shares'] ?? 0)) {
                     Yii::$app->cache->set(static::cacheKeyPortfolioSharesLimit($strategy_alias), $optimal_limit_for_shares, 20 * 60 * 60);
-                } elseif ($optimal_limit_for_shares < Yii::$app->cache->get(static::cacheKeyPortfolioSharesLimit($strategy_alias))) {
+                } else {
                     Yii::$app->cache->set(static::cacheKeyPortfolioSharesLimit($strategy_alias), $selected_strategy['shares_money_limit'] ?? $optimal_limit_for_shares, 20 * 60 * 60);
                 }
             }
