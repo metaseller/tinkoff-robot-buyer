@@ -76,3 +76,11 @@ tests/_support/_generated
 # Local Docker overrides and secrets
 /.env
 /docker-compose.override.yml
+
+# Local agent instructions
+/AGENTS.md
+/CLAUDE.md
+/.agents/
+
+# Local project documentation
+/ai_docs/

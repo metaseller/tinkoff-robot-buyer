@@ -17,27 +17,55 @@ use Tinkoff\Invest\V1\PostOrderRequest;
 use Tinkoff\Invest\V1\PostOrderResponse;
 use Tinkoff\Invest\V1\SecurityTradingStatus;
 
+/**
+ * Проверяет цену лимитной заявки на облигацию в запросе брокеру.
+ *
+ * @see \app\commands\BaseController
+ */
 final class OrderRegressionTest extends TestCase
 {
+    /**
+     * Возвращает сценарии покупки и продажи по стакану или по заданному лимиту.
+     *
+     * @return array<string, array{bool, float|null, float}> Направление, заданная цена и ожидаемая цена заявки
+     */
     public static function bondOrders(): array
     {
         return [
-            'buy ask in percent' => [true, null, 95.25],
+            'buy ask converted to currency' => [true, null, 952.5],
             'sell bid in percent' => [false, null, 94.75],
-            'buy explicit percent' => [true, 95.5, 95.5],
+            'buy explicit limit in currency' => [true, 955.0, 955.0],
             'sell explicit percent' => [false, 94.5, 94.5],
         ];
     }
 
-    /** @dataProvider bondOrders */
+    /**
+     * Проверяет лимит, переданный в PostOrder.
+     *
+     * @dataProvider bondOrders
+     *
+     * @param bool $buy Признак покупки
+     * @param float|null $limit Цена, заданная явно
+     * @param float $expected Ожидаемая цена в запросе
+     */
     #[DataProvider('bondOrders')]
-    public function testBondOrderKeepsApiQuotation(bool $buy, ?float $limit, float $expected): void
+    public function testBondOrderSendsExpectedLimitPrice(bool $buy, ?float $limit, float $expected): void
     {
-        $instrument = (new Bond())->setTicker('TEST')->setFigi('TEST-FIGI')->setLot(1)
-            ->setNominal((new MoneyValue())->setUnits(1000)->setCurrency('rub'))
+        $nominal = (new MoneyValue())
+            ->setUnits(1000)
+            ->setCurrency('rub')
+        ;
+        $instrument = (new Bond())
+            ->setTicker('TEST')
+            ->setFigi('TEST-FIGI')
+            ->setLot(1)
+            ->setNominal($nominal)
             ->setMinPriceIncrement(QuotationHelper::toQuotation(0.01))
             ->setTradingStatus(SecurityTradingStatus::SECURITY_TRADING_STATUS_NORMAL_TRADING)
-            ->setApiTradeAvailableFlag(true)->setBuyAvailableFlag(true)->setSellAvailableFlag(true);
+            ->setApiTradeAvailableFlag(true)
+            ->setBuyAvailableFlag(true)
+            ->setSellAvailableFlag(true)
+        ;
         $instruments = $this->createMock(InstrumentsProvider::class);
         $instruments->expects(self::once())->method('bondByTicker')->willReturn($instrument);
         $market = $this->createMock(MarketDataProvider::class);
@@ -77,8 +105,17 @@ final class OrderRegressionTest extends TestCase
     }
 }
 
+/**
+ * Вызывает обработчик ручной покупки или продажи в тесте.
+ */
 final class ManualOrderProbe extends BaseController
 {
+    /**
+     * Выставляет тестовую лимитную заявку по заданному направлению.
+     *
+     * @param bool $buy Признак покупки
+     * @param float|null $price Лимит цены, если задан
+     */
     public function executeOrder(bool $buy, ?float $price): void
     {
         if ($buy) {

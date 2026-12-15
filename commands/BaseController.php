@@ -2,6 +2,7 @@
 
 namespace app\commands;
 
+use app\components\base\Security;
 use app\components\console\Controller;
 use app\components\log\Log;
 use app\models\TIAccount;
@@ -121,22 +122,12 @@ abstract class BaseController extends Controller
         $instrument_models = [];
 
         foreach ($tickers as $ticker) {
-            switch ($type) {
-                case 'etf':
-                    $instrument_models[$ticker] = $instruments->etfByTicker($ticker);
-
-                    break;
-                case 'share':
-                    $instrument_models[$ticker] = $instruments->shareByTicker($ticker);
-
-                    break;
-                case 'bond':
-                    $instrument_models[$ticker] = $instruments->bondByTicker($ticker);
-
-                    break;
-                default:
-                    throw new Exception('Unsupported instrument type');
-            }
+            $instrument_models[$ticker] = match ($type) {
+                'etf' => $instruments->etfByTicker($ticker),
+                'share' => $instruments->shareByTicker($ticker),
+                'bond' => $instruments->bondByTicker($ticker),
+                default => throw new Exception('Unsupported instrument type'),
+            };
         }
 
         return $instrument_models;
@@ -317,13 +308,30 @@ abstract class BaseController extends Controller
      * @param TIAccount $account DTO кредов аккаунта
      * @param Bond|Etf|Share|Currency $instrument Инструмент к покупке
      * @param int $quantity Количество лотов
-     * @param Quotation $price Лимит цены
+     * @param Quotation $price Лимит цены в валюте расчётов
      *
      * @return string|null Идентификатор заявки или <code>null</code> в случае неуспеха
      *
      * @throws Exception
      */
     protected static function placeBuyOrder(TIAccount $account, $instrument, int $quantity, Quotation $price): ?string
+    {
+        return static::postBuyOrder($account, $instrument, $quantity, $price)?->getOrderId();
+    }
+
+    /**
+     * Выставляет лимитную заявку и возвращает ответ брокера с её статусом.
+     *
+     * @param TIAccount $account DTO кредов аккаунта
+     * @param Bond|Etf|Share|Currency $instrument Инструмент к покупке
+     * @param int $quantity Количество лотов
+     * @param Quotation $price Лимит цены в валюте расчётов
+     *
+     * @return PostOrderResponse|null Ответ брокера
+     *
+     * @throws Exception
+     */
+    protected static function postBuyOrder(TIAccount $account, Bond|Etf|Share|Currency $instrument, int $quantity, Quotation $price): ?PostOrderResponse
     {
         static::validateOrder($quantity, $price, $instrument);
         $tinkoff_api = TIServices::apiClient($account->profile);
@@ -336,7 +344,7 @@ abstract class BaseController extends Controller
         $post_order_request->setAccountId($account->accountId);
         $post_order_request->setOrderType(OrderType::ORDER_TYPE_LIMIT);
 
-        /** @var \app\components\base\Security $security */
+        /** @var Security $security */
         $security = Yii::$app->security;
         $order_id = $security->generateRandomLettersNumbers(32);
 
@@ -346,11 +354,7 @@ abstract class BaseController extends Controller
         list($response, $status) = $tinkoff_api->ordersServiceClient->PostOrder($post_order_request)->wait();
         static::processRequestStatus($status);
 
-        if (!$response) {
-            return null;
-        }
-
-        return $response->getOrderId();
+        return $response;
     }
 
     /**
@@ -378,7 +382,7 @@ abstract class BaseController extends Controller
         $post_order_request->setAccountId($account->accountId);
         $post_order_request->setOrderType(OrderType::ORDER_TYPE_LIMIT);
 
-        /** @var \app\components\base\Security $security */
+        /** @var Security $security */
         $security = Yii::$app->security;
         $order_id = $security->generateRandomLettersNumbers(32);
 
@@ -388,22 +392,25 @@ abstract class BaseController extends Controller
         list($response, $status) = $tinkoff_api->ordersServiceClient->PostOrder($post_order_request)->wait();
         static::processRequestStatus($status);
 
-        if (!$response) {
-            return null;
-        }
+        return $response?->getOrderId();
 
-        return $response->getOrderId();
     }
 
+    /**
+     * @throws ValidateException
+     */
     protected static function validateOrder(int $quantity, Quotation $price, $instrument): void
     {
         if ($quantity <= 0 || QuotationHelper::toInteger($price) <= 0) {
             throw new ValidateException('Order quantity and price must be positive');
         }
+
         $increment = $instrument->getMinPriceIncrement();
+
         if (!$increment || QuotationHelper::toInteger($increment) <= 0) {
             throw new ValidateException('Instrument price increment must be positive');
         }
+
         if (!QuotationHelper::isPriceValid($price, $instrument)) {
             throw new ValidateException('Order price does not match the instrument price increment');
         }
@@ -477,22 +484,12 @@ abstract class BaseController extends Controller
 
         echo 'Ищем инструмент' . PHP_EOL;
 
-        switch ($type) {
-            case 'etf':
-                $target_instrument = $tinkoff_instruments->etfByTicker($ticker);
-
-                break;
-            case 'share':
-                $target_instrument = $tinkoff_instruments->shareByTicker($ticker);
-
-                break;
-            case 'bond':
-                $target_instrument = $tinkoff_instruments->bondByTicker($ticker);
-
-                break;
-            default:
-                throw new Exception('Not supported type');
-        }
+        $target_instrument = match ($type) {
+            'etf' => $tinkoff_instruments->etfByTicker($ticker),
+            'share' => $tinkoff_instruments->shareByTicker($ticker),
+            'bond' => $tinkoff_instruments->bondByTicker($ticker),
+            default => throw new Exception('Not supported type'),
+        };
 
         echo 'Найден инструмент: ' . $target_instrument->serializeToJsonString() . PHP_EOL;
 

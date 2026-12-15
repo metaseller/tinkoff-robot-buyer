@@ -5,6 +5,7 @@ namespace app\commands;
 use app\components\log\Log;
 use app\components\traits\ProgressTrait;
 use app\helpers\ArrayHelper;
+use app\helpers\DateTimeHelper;
 use app\helpers\NumbersHelper;
 use app\models\TelegramBot;
 use app\models\TIAccount;
@@ -13,14 +14,15 @@ use Exception;
 use Metaseller\TinkoffInvestApi2\dto\Price;
 use Metaseller\TinkoffInvestApi2\dto\Quantity;
 use Metaseller\TinkoffInvestApi2\exceptions\InstrumentNotFoundException;
-use Metaseller\TinkoffInvestApi2\exceptions\ValidateException;
 use Metaseller\TinkoffInvestApi2\helpers\InstrumentsHelper;
 use Metaseller\TinkoffInvestApi2\helpers\QuotationHelper;
 use Throwable;
 use Tinkoff\Invest\V1\Bond;
+use Tinkoff\Invest\V1\Etf;
 use Tinkoff\Invest\V1\CancelOrderRequest;
 use Tinkoff\Invest\V1\GetOrdersRequest;
 use Tinkoff\Invest\V1\GetOrdersResponse;
+use Tinkoff\Invest\V1\OrderExecutionReportStatus;
 use Tinkoff\Invest\V1\OrderState;
 use Tinkoff\Invest\V1\PortfolioPosition;
 use Tinkoff\Invest\V1\PortfolioResponse;
@@ -28,6 +30,7 @@ use Tinkoff\Invest\V1\Quotation;
 use Tinkoff\Invest\V1\Share;
 use Yii;
 use yii\helpers\Console;
+use yii\redis\Mutex;
 
 /**
  * Консольный контроллер, обслуживающий стратегию автоматической ребалансировки и управления портфелем
@@ -75,6 +78,21 @@ class RebalanceController extends BaseController
             'm' => 35,
         ],
     ];
+
+    /**
+     * @var int Пауза после отмены заявки или продажи денежного фонда, в секундах
+     */
+    protected const int ORDER_SETTLEMENT_WAIT_SECONDS = 15;
+
+    /**
+     * @var int Срок хранения заявки в реестре, в секундах
+     */
+    protected const int ORDER_REGISTRY_TTL_SECONDS = DateTimeHelper::SECONDS_IN_DAY;
+
+    /**
+     * @var int Срок блокировки одновременных покупок на счёте, в секундах
+     */
+    protected const int BUY_ITERATION_LOCK_SECONDS = 30 * 60;
 
     /**
      * Выбор режима работы стратегии и запуск логики, соответствующей режиму
@@ -185,7 +203,7 @@ class RebalanceController extends BaseController
                 $current_mode = static::MODE_AUTO_BUY_BONDS;
             }
 
-            echo 'Cледущее состояние стратегии: ' . $current_mode . PHP_EOL;
+            echo 'Следующее состояние стратегии: ' . $current_mode . PHP_EOL;
 
             Yii::$app->cache->set(static::cacheKeyRebalanceMode($strategy_alias), $current_mode);
         } catch (Throwable $e) {
@@ -204,566 +222,23 @@ class RebalanceController extends BaseController
     }
 
     /**
-     * Итерация попытки выставления заявки на покупку облигаций
-     *
-     * Метод вычисляет, хватает ли средств и если есть возможность - выставляет/обновляет заявки на покупку
+     * Выполняет одну итерацию покупки облигаций по настройкам стратегии.
      *
      * @param string $strategy_alias Алиас стратегии
-     *
-     * @throws Exception
      */
     public function actionAutoBuyBonds(string $strategy_alias): void
     {
-        static::stdoutStart(__FUNCTION__, static::STRATEGY_MANAGE_LOG_TARGET);
-
-        try {
-            list ($economy_buy, $force_buy) = static::strategyWorkType();
-
-            if (!$economy_buy && !$force_buy) {
-                echo 'Sleep period' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $all_manage_strategies = Yii::$app->params['strategies']['manage'] ?? [];
-            $selected_strategy = $all_manage_strategies[$strategy_alias] ?? [];
-            $buy_settings = $selected_strategy['bonds'] ?? [];
-
-            if (empty($buy_settings)) {
-                echo 'No bonds tasks' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $account = $selected_strategy['account'] ?? null;
-
-            if (!$account) {
-                echo 'Account is empty' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $account = TIAccount::create($account);
-            $tinkoff_api = TIServices::apiClient($account->profile);
-            $instruments = TIServices::instruments($account->profile);
-
-            $money_etf_instrument = null;
-
-            if ($money_etf_instrument_ticker = $selected_strategy['parking_money_etf'] ?? null) {
-                $money_etf_instrument = $instruments->etfByTicker($money_etf_instrument_ticker);
-            }
-
-            $base_tasks_to_buy_bonds = static::prepareTaskInstruments($account, 'bond', $buy_settings);
-
-            if (!$base_tasks_to_buy_bonds) {
-                echo 'Tasks list is empty' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $tasks_related_orders = static::findTasksRelatedOrders($account, $base_tasks_to_buy_bonds);
-
-            list($portfolio_money, $etf_money, $single_etf_price, $money_etf_quantity) = static::portfolioMoneyTotal($account->accountId, 'rub', $money_etf_instrument);
-            $available_money = $portfolio_money + $etf_money;
-
-            echo 'Total money:' . $available_money . PHP_EOL;
-
-            $tasks_to_buy_bonds = static::prepareBondTaskPrices($account, $base_tasks_to_buy_bonds, $available_money, $portfolio_money);
-
-            if (!empty($tasks_related_orders)) {
-                foreach ($tasks_to_buy_bonds as $ticker => $task) {
-                    foreach ($tasks_related_orders as $tro_i => $tasks_related_order) {
-                        if (($tasks_related_order['ticker'] ?? 'Unknown') === $ticker) {
-                            echo 'Task for ticker ' . $ticker . ' already sent. Skip' . PHP_EOL;
-
-                            unset($tasks_to_buy_bonds[$ticker]);
-
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (empty($tasks_to_buy_bonds) && !empty($tasks_related_orders)) {
-                echo 'We should cancel some orders' . PHP_EOL;
-
-                shuffle($tasks_related_orders);
-
-                $order_to_cancel = reset($tasks_related_orders);
-
-                echo 'Cancel order: ' . ($order_to_cancel['ticker'] ?? 'Unknown') . '(' . ($order_to_cancel['order_id'] ?? 'Unknown') . ')' . PHP_EOL;
-
-                $cancel_order_request = new CancelOrderRequest();
-                $cancel_order_request->setAccountId($account->accountId);
-                $cancel_order_request->setOrderId($order_to_cancel['order_id']);
-
-                /** @var GetOrdersResponse $response */
-                list($response, $status) = $tinkoff_api->ordersServiceClient->CancelOrder($cancel_order_request)->wait();
-                static::processRequestStatus($status, true);
-
-                sleep(15);
-
-                echo 'Order cancelled' . PHP_EOL;
-
-                foreach ($tasks_related_orders as $tro_i => $tasks_related_order) {
-                    if (($tasks_related_order['ticker'] ?? 'Unknown') === ($order_to_cancel['ticker'] ?? 'Unknown')) {
-                        unset($tasks_related_orders[$tro_i]);
-                    }
-                }
-
-                list($portfolio_money, $etf_money, $single_etf_price, $money_etf_quantity) = static::portfolioMoneyTotal($account->accountId, 'rub', $money_etf_instrument);
-                $available_money = $portfolio_money + $etf_money;
-
-                echo 'Total money:' . $available_money . PHP_EOL;
-
-                $tasks_to_buy_bonds = static::prepareBondTaskPrices($account, $base_tasks_to_buy_bonds, $available_money, $portfolio_money);
-
-                if (!empty($tasks_related_orders)) {
-                    foreach ($tasks_to_buy_bonds as $ticker => $task) {
-                        foreach ($tasks_related_orders as $tro_i => $tasks_related_order) {
-                            if (($tasks_related_order['ticker'] ?? 'Unknown') === $ticker) {
-                                echo 'Task for ticker ' . $ticker . ' already sent. Skip' . PHP_EOL;
-
-                                unset($tasks_to_buy_bonds[$ticker]);
-
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (empty($tasks_to_buy_bonds)) {
-                echo 'Nothing to buy after prepare' . PHP_EOL;
-
-                $stdout_data = ob_get_contents();
-                ob_end_clean();
-
-                if ($stdout_data) {
-                    Log::info($stdout_data, static::STRATEGY_MANAGE_LOG_TARGET);
-
-                    echo $stdout_data;
-                }
-
-                return;
-            }
-
-            $commission = static::COMMISSION;
-
-            echo 'After Prepare Tasks List:' . PHP_EOL;
-
-            $prior_tasks_to_buy_bonds = [];
-
-            foreach ($tasks_to_buy_bonds as $ticker => $task) {
-                echo $ticker . ' -> ';
-                echo $task['limit'] . ' ' . ($task['prior'] ? 'Prior!' : '') . PHP_EOL;
-
-                if ($task['prior'] && $task['limit'] > 0) {
-                    $prior_tasks_to_buy_bonds[$ticker] = $task;
-                }
-            }
-
-            if (!empty($prior_tasks_to_buy_bonds)) {
-                $tasks_to_buy_bonds = $prior_tasks_to_buy_bonds;
-            }
-
-            shuffle($tasks_to_buy_bonds);
-
-            $task = reset($tasks_to_buy_bonds);
-
-            $target_instrument = $task['instrument'];
-            $target_limit = $task['limit'];
-
-            echo 'Target instrument located: ' . $target_instrument->getTicker() . '(' . $target_limit . ')' . PHP_EOL;
-
-            $instrument_top_prices = TIServices::marketdata($account->profile)->getOrderbookTopPrices($target_instrument, false);
-
-            if (!$instrument_top_prices) {
-                echo 'Error on getting instrument price' . PHP_EOL;
-
-                throw new Exception('Error on getting instrument price');
-            }
-
-            $top_ask_price = $instrument_top_prices['ask'];
-            $top_bid_price = $instrument_top_prices['bid'];
-
-            if ($economy_buy) {
-                $current_buy_price = $top_bid_price;
-                $current_buy_price_decimal = QuotationHelper::toCurrency(
-                    QuotationHelper::toDecimal($current_buy_price) + QuotationHelper::toDecimal($target_instrument->getMinPriceIncrement()),
-                    $target_instrument
-                );
-            } elseif ($force_buy) {
-                $current_buy_price = $top_ask_price;
-                $current_buy_price_decimal = QuotationHelper::toCurrency($current_buy_price, $target_instrument);
-            } else {
-                echo 'Error on buy scheme selection' . PHP_EOL;
-
-                $stdout_data = ob_get_contents();
-                ob_end_clean();
-
-                if ($stdout_data) {
-                    Log::info($stdout_data, static::STRATEGY_MANAGE_LOG_TARGET);
-
-                    echo $stdout_data;
-                }
-
-                return;
-            }
-
-            echo 'Target instrument price: ' . $current_buy_price_decimal . PHP_EOL;
-
-            $nkd = $target_instrument->getAciValue();
-
-            $nkd_decimal = 0;
-
-            if ($nkd) {
-                $nkd_decimal = QuotationHelper::toDecimal($nkd);
-            }
-
-            echo 'NKD correction: ' . $nkd_decimal . PHP_EOL;
-
-            $we_can_buy = (int)floor($available_money / ($current_buy_price_decimal * (1 + $commission) + $nkd_decimal));
-
-            echo 'We can buy ' . $we_can_buy . ' lots' . PHP_EOL;
-
-            $we_can_buy = min($we_can_buy, $target_limit);
-
-            echo 'But we should buy ' . $we_can_buy . ' lots' . PHP_EOL;
-
-            if ($we_can_buy <= 0) {
-                echo 'Zero can buy' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $need_money_from_etf = ($current_buy_price_decimal * (1 + $commission) + $nkd_decimal) * $we_can_buy - $portfolio_money;
-            $need_wait = false;
-
-            if ($need_money_from_etf > 0 && $single_etf_price) {
-                $need_sell_etf_lots = (int) ceil(1.02 * (1 + $commission) * $need_money_from_etf / $single_etf_price);
-
-                echo 'We need to sell ' . $need_sell_etf_lots . ' LQDT lots' . PHP_EOL;
-
-                if ($need_sell_etf_lots > $money_etf_quantity) {
-                    echo 'There are not that many ETF items for sale' . PHP_EOL;
-
-                    static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                    return;
-                }
-
-                if ($need_sell_etf_lots > 0) {
-                    $this->sellTaskLogic($account->accountId, 'etf', $money_etf_instrument->getTicker(), $need_sell_etf_lots);
-
-                    $need_wait = true;
-                }
-            } else {
-                echo 'Money is enough' . PHP_EOL;
-            }
-
-            if ($need_wait) {
-                sleep(15);
-            }
-
-            $this->buyTaskLogic($account->accountId, 'bond', $target_instrument->getTicker(), $we_can_buy, $force_buy ? null : $current_buy_price_decimal);
-
-            TelegramBot::notifyTelegram($account->accountId, 'Инициирована покупка облигации [[' . $target_instrument->getTicker() . ']] ' . static::escapeMarkdown($target_instrument->getName()) . ' по цене ' . ($force_buy ? 'лучшей' : $current_buy_price_decimal));
-        } catch (Throwable $e) {
-            echo 'Ошибка: ' . $e->getMessage() . PHP_EOL . $e->getTraceAsString() . PHP_EOL;
-
-            Log::error('Error on action ' . __FUNCTION__ . ': ' . $e->getMessage() . $e->getTraceAsString(), static::STRATEGY_MANAGE_LOG_TARGET);
-        }
-
-        static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
+        $this->autoBuy($strategy_alias, static::MODE_AUTO_BUY_BONDS, __FUNCTION__);
     }
 
     /**
-     * Итерация попытки выставления заявки на покупку акций в соответствии с предварительно вычисленным заданием
-     *
-     * Метод вычисляет, хватает ли средств и если есть возможность - выставляет/обновляет заявки на покупку
+     * Итерация покупки акций по заданию из кеша.
      *
      * @param string $strategy_alias Алиас стратегии
-     *
-     * @throws Exception
      */
     public function actionAutoBuyShares(string $strategy_alias): void
     {
-        static::stdoutStart(__FUNCTION__, static::STRATEGY_MANAGE_LOG_TARGET);
-
-        try {
-            list ($economy_buy, $force_buy) = static::strategyWorkType();
-
-            if (!$economy_buy && !$force_buy) {
-                echo 'Sleep period' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $all_manage_strategies = Yii::$app->params['strategies']['manage'] ?? [];
-            $selected_strategy = $all_manage_strategies[$strategy_alias] ?? [];
-
-            $buy_settings = Yii::$app->cache->get(static::cacheKeyStrategySharesTask($strategy_alias));
-
-            if (empty($buy_settings)) {
-                echo 'No shares tasks' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $account = $selected_strategy['account'] ?? null;
-
-            if (!$account) {
-                echo 'Account is empty' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $account = TIAccount::create($account);
-            $tinkoff_api = TIServices::apiClient($account->profile);
-            $instruments = TIServices::instruments($account->profile);
-
-            $money_etf_instrument = null;
-
-            if ($money_etf_instrument_ticker = $selected_strategy['parking_money_etf'] ?? null) {
-                $money_etf_instrument = $instruments->etfByTicker($money_etf_instrument_ticker);
-            }
-
-            $base_tasks_to_buy_shares = static::prepareTaskInstruments($account, 'share', $buy_settings);
-
-            if (!$base_tasks_to_buy_shares) {
-                echo 'Tasks list is empty' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $tasks_related_orders = static::findTasksRelatedOrders($account, $base_tasks_to_buy_shares);
-
-            list($portfolio_money, $etf_money, $single_etf_price, $money_etf_quantity) = static::portfolioMoneyTotal($account->accountId, 'rub', $money_etf_instrument);
-            $available_money = $portfolio_money + $etf_money;
-
-            echo 'Total money:' . $available_money . PHP_EOL;
-
-            $tasks_to_buy_shares = static::prepareSharesTaskPrices($account, $base_tasks_to_buy_shares, $available_money, $portfolio_money);
-
-            if (!empty($tasks_related_orders)) {
-                foreach ($tasks_to_buy_shares as $ticker => $task) {
-                    foreach ($tasks_related_orders as $tro_i => $tasks_related_order) {
-                        if (($tasks_related_order['ticker'] ?? 'Unknown') === $ticker) {
-                            echo 'Task for ticker ' . $ticker . ' already sent. Skip' . PHP_EOL;
-
-                            unset($tasks_to_buy_shares[$ticker]);
-
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (empty($tasks_to_buy_shares) && !empty($tasks_related_orders)) {
-                echo 'We should cancel some orders' . PHP_EOL;
-
-                shuffle($tasks_related_orders);
-
-                $order_to_cancel = reset($tasks_related_orders);
-
-                echo 'Cancel order: ' . ($order_to_cancel['ticker'] ?? 'Unknown') . '(' . ($order_to_cancel['order_id'] ?? 'Unknown') . ')' . PHP_EOL;
-
-                $cancel_order_request = new CancelOrderRequest();
-                $cancel_order_request->setAccountId($account->accountId);
-                $cancel_order_request->setOrderId($order_to_cancel['order_id']);
-
-                /** @var GetOrdersResponse $response */
-                list($response, $status) = $tinkoff_api->ordersServiceClient->CancelOrder($cancel_order_request)->wait();
-                static::processRequestStatus($status, true);
-
-                sleep(15);
-
-                echo 'Order cancelled' . PHP_EOL;
-
-                foreach ($tasks_related_orders as $tro_i => $tasks_related_order) {
-                    if (($tasks_related_order['ticker'] ?? 'Unknown') === ($order_to_cancel['ticker'] ?? 'Unknown')) {
-                        unset($tasks_related_orders[$tro_i]);
-                    }
-                }
-
-                list($portfolio_money, $etf_money, $single_etf_price, $money_etf_quantity) = static::portfolioMoneyTotal($account->accountId, 'rub', $money_etf_instrument);
-                $available_money = $portfolio_money + $etf_money;
-
-                echo 'Total money:' . $available_money . PHP_EOL;
-
-                $tasks_to_buy_shares = static::prepareSharesTaskPrices($account, $base_tasks_to_buy_shares, $available_money, $portfolio_money);
-
-                if (!empty($tasks_related_orders)) {
-                    foreach ($tasks_to_buy_shares as $ticker => $task) {
-                        foreach ($tasks_related_orders as $tro_i => $tasks_related_order) {
-                            if (($tasks_related_order['ticker'] ?? 'Unknown') === $ticker) {
-                                echo 'Task for ticker ' . $ticker . ' already sent. Skip' . PHP_EOL;
-
-                                unset($tasks_to_buy_shares[$ticker]);
-
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (empty($tasks_to_buy_shares)) {
-                echo 'Nothing to buy after prepare' . PHP_EOL;
-
-                $stdout_data = ob_get_contents();
-                ob_end_clean();
-
-                if ($stdout_data) {
-                    Log::info($stdout_data, static::STRATEGY_MANAGE_LOG_TARGET);
-
-                    echo $stdout_data;
-                }
-
-                return;
-            }
-
-            $commission = static::COMMISSION;
-
-            echo 'After Prepare Tasks List:' . PHP_EOL;
-
-            $prior_tasks_to_buy_shares = [];
-
-            foreach ($tasks_to_buy_shares as $ticker => $task) {
-                echo $ticker . ' -> ';
-                echo $task['limit'] . ' ' . ($task['prior'] ? 'Prior!' : '') . PHP_EOL;
-
-                if ($task['prior'] && $task['limit'] > 0) {
-                    $prior_tasks_to_buy_shares[$ticker] = $task;
-                }
-            }
-
-            if (!empty($prior_tasks_to_buy_shares)) {
-                $tasks_to_buy_shares = $prior_tasks_to_buy_shares;
-            }
-
-            shuffle($tasks_to_buy_shares);
-
-            $task = reset($tasks_to_buy_shares);
-
-            $target_instrument = $task['instrument'];
-            $target_limit = $task['limit'];
-
-            echo 'Target instrument located: ' . $target_instrument->getTicker() . '(' . $target_limit . ')' . PHP_EOL;
-
-            $instrument_top_prices = TIServices::marketdata($account->profile)->getOrderbookTopPrices($target_instrument, false);
-
-            if (!$instrument_top_prices) {
-                echo 'Error on getting instrument price' . PHP_EOL;
-
-                throw new Exception('Error on getting instrument price');
-            }
-
-            $top_ask_price = $instrument_top_prices['ask'];
-            $top_bid_price = $instrument_top_prices['bid'];
-
-            if ($economy_buy) {
-                $current_buy_price = $top_bid_price;
-                $current_buy_price_decimal = QuotationHelper::toCurrency($current_buy_price, $target_instrument) + QuotationHelper::toDecimal($target_instrument->getMinPriceIncrement());
-            } elseif ($force_buy) {
-                $current_buy_price = $top_ask_price;
-                $current_buy_price_decimal = QuotationHelper::toCurrency($current_buy_price, $target_instrument);
-            } else {
-                echo 'Error on buy scheme selection' . PHP_EOL;
-
-                $stdout_data = ob_get_contents();
-                ob_end_clean();
-
-                if ($stdout_data) {
-                    Log::info($stdout_data, static::STRATEGY_MANAGE_LOG_TARGET);
-
-                    echo $stdout_data;
-                }
-
-                return;
-            }
-
-            $current_buy_lot_price_decimal = $current_buy_price_decimal * $target_instrument->getLot();
-
-            echo 'Target instrument price: ' . $current_buy_price_decimal . PHP_EOL;
-            echo 'Target instrument lot price: ' . $current_buy_lot_price_decimal . PHP_EOL;
-
-            $we_can_buy = (int) floor($available_money / ($current_buy_lot_price_decimal * (1 + $commission)));
-
-            echo 'We can buy ' . $we_can_buy . ' lots' . PHP_EOL;
-
-            $we_can_buy = min($we_can_buy, (int) ($target_limit / $target_instrument->getLot()));
-
-            echo 'But we should buy ' . $we_can_buy . ' lots' . PHP_EOL;
-
-            if ($we_can_buy <= 0) {
-                echo 'Zero can buy' . PHP_EOL;
-
-                static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                return;
-            }
-
-            $need_money_from_etf = ($current_buy_lot_price_decimal * (1 + $commission)) * $we_can_buy - $portfolio_money;
-            $need_wait = false;
-
-            if ($need_money_from_etf > 0 && $single_etf_price) {
-                $need_sell_etf_lots = (int) ceil(1.02 * (1 + $commission) * $need_money_from_etf / $single_etf_price);
-
-                echo 'We need to sell ' . $need_sell_etf_lots . ' LQDT lots' . PHP_EOL;
-
-                if ($need_sell_etf_lots > $money_etf_quantity) {
-                    echo 'There are not that many ETF items for sale' . PHP_EOL;
-
-                    static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
-
-                    return;
-                }
-
-                if ($need_sell_etf_lots > 0) {
-                    $this->sellTaskLogic($account->accountId, 'etf', $money_etf_instrument->getTicker(), $need_sell_etf_lots);
-
-                    $need_wait = true;
-                }
-            } else {
-                echo 'Money is enough' . PHP_EOL;
-            }
-
-            if ($need_wait) {
-                sleep(15);
-            }
-
-            $this->buyTaskLogic($account->accountId, 'share', $target_instrument->getTicker(), $we_can_buy, $force_buy ? null : $current_buy_price_decimal);
-
-            TelegramBot::notifyTelegram($account->accountId, 'Инициирована покупка акции [[' . $target_instrument->getTicker() . ']] ' . static::escapeMarkdown($target_instrument->getName()) . ' по цене ' . ($force_buy ? 'лучшей' : $current_buy_price_decimal));
-
-            static::setForceRecalculateSharesTaskFlag($strategy_alias);
-        } catch (Throwable $e) {
-            echo 'Ошибка: ' . $e->getMessage() . PHP_EOL . $e->getTraceAsString() . PHP_EOL;
-
-            Log::error('Error on action ' . __FUNCTION__ . ': ' . $e->getMessage() . $e->getTraceAsString(), static::STRATEGY_MANAGE_LOG_TARGET);
-        }
-
-        static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
+        $this->autoBuy($strategy_alias, static::MODE_AUTO_BUY_SHARES, __FUNCTION__);
     }
 
     /**
@@ -786,22 +261,12 @@ class RebalanceController extends BaseController
 
             echo 'Ищем инструмент' . PHP_EOL;
 
-            switch ($type) {
-                case 'etf':
-                    $target_instrument = $tinkoff_instruments->etfByTicker($ticker);
-
-                    break;
-                case 'share':
-                    $target_instrument = $tinkoff_instruments->shareByTicker($ticker);
-
-                    break;
-                case 'bond':
-                    $target_instrument = $tinkoff_instruments->bondByTicker($ticker);
-
-                    break;
-                default:
-                    throw new Exception('Not supported type');
-            }
+            $target_instrument = match ($type) {
+                'etf' => $tinkoff_instruments->etfByTicker($ticker),
+                'share' => $tinkoff_instruments->shareByTicker($ticker),
+                'bond' => $tinkoff_instruments->bondByTicker($ticker),
+                default => throw new Exception('Not supported type'),
+            };
 
             echo 'Найден инструмент: ' . $target_instrument->serializeToJsonString() . PHP_EOL;
 
@@ -1385,6 +850,259 @@ class RebalanceController extends BaseController
     }
 
     /**
+     * Запускает итерацию покупки с блокировкой по брокерскому счёту.
+     *
+     * @param string $strategy_alias Алиас стратегии
+     * @param string $mode Ветка стратегии
+     * @param string $action Имя консольной команды для журнала
+     */
+    protected function autoBuy(string $strategy_alias, string $mode, string $action): void
+    {
+        static::stdoutStart($action, static::STRATEGY_MANAGE_LOG_TARGET);
+
+        try {
+            [$economy_buy, $force_buy] = static::strategyWorkType();
+
+            if (!$economy_buy && !$force_buy) {
+                echo 'Sleep period' . PHP_EOL;
+
+                return;
+            }
+
+            $strategy = Yii::$app->params['strategies']['manage'][$strategy_alias] ?? [];
+            $is_bond = $mode === static::MODE_AUTO_BUY_BONDS;
+            $buy_settings = $is_bond
+                ? ($strategy['bonds'] ?? [])
+                : Yii::$app->cache->get(static::cacheKeyStrategySharesTask($strategy_alias));
+
+            if (!$buy_settings) {
+                echo 'No ' . $mode . ' tasks' . PHP_EOL;
+
+                return;
+            }
+
+            if (empty($strategy['account'])) {
+                echo 'Account is empty' . PHP_EOL;
+
+                return;
+            }
+
+            $account = TIAccount::create($strategy['account']);
+            $lock_name = 'rebalance-buy:' . $account->accountId;
+            $mutex = new Mutex(['expire' => static::BUY_ITERATION_LOCK_SECONDS]);
+
+            if (!$mutex->acquire($lock_name)) {
+                echo 'Another buy iteration is running for this account' . PHP_EOL;
+
+                return;
+            }
+
+            try {
+                $this->processBuyIteration(
+                    $account,
+                    $strategy_alias,
+                    $mode,
+                    $is_bond ? 'bond' : 'share',
+                    $buy_settings,
+                    $strategy['parking_money_etf'] ?? null
+                );
+            } finally {
+                $mutex->release($lock_name);
+            }
+        } catch (Throwable $e) {
+            echo 'Ошибка: ' . $e->getMessage() . PHP_EOL . $e->getTraceAsString() . PHP_EOL;
+            Log::error('Error on action ' . $action . ': ' . $e->getMessage() . $e->getTraceAsString(), static::STRATEGY_MANAGE_LOG_TARGET);
+        } finally {
+            static::stdoutEnd(static::STRATEGY_MANAGE_LOG_TARGET);
+        }
+    }
+
+    /**
+     * Подбирает одну покупку и при необходимости последовательно освобождает средства.
+     *
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param string $strategy_alias Алиас стратегии
+     * @param string $mode Ветка стратегии
+     * @param string $type Тип инструмента, <code>bond</code> или <code>share</code>
+     * @param array<string, int> $buy_settings Целевое количество бумаг по тикерам
+     * @param string|null $parking_ticker Тикер денежного фонда
+     *
+     * @throws Throwable
+     */
+    protected function processBuyIteration(
+        TIAccount $account,
+        string $strategy_alias,
+        string $mode,
+        string $type,
+        array $buy_settings,
+        ?string $parking_ticker
+    ): void
+    {
+        $active_orders = static::getActiveOrders($account);
+        $orders_to_cancel = static::syncBuyOrderRegistry($account, $strategy_alias, $active_orders);
+
+        $base_tasks = static::prepareTaskInstruments($account, $type, $buy_settings);
+
+        if (!$base_tasks) {
+            echo 'Tasks list is empty' . PHP_EOL;
+
+            return;
+        }
+
+        // Инструмент снятой заявки можно будет заново рассмотреть в следующем цикле.
+        // В текущем цикле освободившиеся деньги идут на задание, ради которого сняли заявку.
+        $active_figis = [];
+
+        foreach ($active_orders as $order) {
+            $active_figis[$order->getFigi()] = true;
+        }
+
+        $base_tasks = array_filter($base_tasks, static function (array $task) use ($active_figis): bool {
+            return !isset($active_figis[$task['instrument']->getFigi()]);
+        });
+
+        if (!$base_tasks) {
+            echo 'Tasks already have active orders' . PHP_EOL;
+
+            return;
+        }
+
+        $money_etf = $parking_ticker
+            ? TIServices::instruments($account->profile)->etfByTicker($parking_ticker)
+            : null;
+
+        while (true) {
+            [$economy_buy, $force_buy] = static::strategyWorkType();
+
+            if (!$economy_buy && !$force_buy) {
+                echo 'Sleep period' . PHP_EOL;
+
+                return;
+            }
+
+            [$cash, , $etf_price, $etf_quantity] = static::portfolioMoneyTotal($account->accountId, 'rub', $money_etf);
+            $tasks = static::remainingBuyTasks($account, $type, $base_tasks);
+            [$purchase, $needs_money] = static::findPurchase($account, $tasks, $economy_buy, $cash, $money_etf, $etf_price, $etf_quantity);
+
+            if ($purchase) {
+                $this->submitStrategyPurchase($account, $strategy_alias, $mode, $type, $purchase, $money_etf);
+
+                return;
+            }
+
+            if (!$needs_money) {
+                break;
+            }
+
+            $oldest_order = array_shift($orders_to_cancel);
+
+            if (!$oldest_order) {
+                break;
+            }
+
+            $this->cancelBuyOrder($account, $oldest_order);
+        }
+
+        echo 'Nothing to buy after prepare' . PHP_EOL;
+    }
+
+    /**
+     * Выставляет рассчитанную покупку и регистрирует принятую брокером заявку.
+     *
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param string $strategy_alias Алиас стратегии
+     * @param string $mode Ветка стратегии
+     * @param string $type Тип инструмента, <code>bond</code> или <code>share</code>
+     * @param array{instrument: Bond|Share, price: Quotation, lots: int, etf_lots: int} $purchase Параметры покупки с ценой в валюте расчётов
+     * @param Etf|null $money_etf Денежный фонд для пополнения свободных средств
+     *
+     * @throws Throwable
+     */
+    protected function submitStrategyPurchase(
+        TIAccount $account,
+        string $strategy_alias,
+        string $mode,
+        string $type,
+        array $purchase,
+        ?Etf $money_etf
+    ): void
+    {
+        $instrument = $purchase['instrument'];
+
+        if ($money_etf && $purchase['etf_lots'] > 0) {
+            $this->sellTaskLogic($account->accountId, 'etf', $money_etf->getTicker(), $purchase['etf_lots']);
+            $this->waitForOrderSettlement();
+
+            [$economy_buy, $force_buy] = static::strategyWorkType();
+
+            if (!$economy_buy && !$force_buy) {
+                return;
+            }
+        }
+
+        $lots = $purchase['lots'];
+        $price = $purchase['price'];
+        $response = static::postBuyOrder($account, $instrument, $lots, $price);
+        $order_id = $response?->getOrderId();
+
+        if (!$order_id || !in_array($response->getExecutionReportStatus(), [
+            OrderExecutionReportStatus::EXECUTION_REPORT_STATUS_NEW,
+            OrderExecutionReportStatus::EXECUTION_REPORT_STATUS_PARTIALLYFILL,
+            OrderExecutionReportStatus::EXECUTION_REPORT_STATUS_FILL,
+        ], true)) {
+            throw new Exception('Buy order was not accepted');
+        }
+
+        static::rememberBuyOrder($account, $strategy_alias, $mode, $type, $instrument, $lots, $order_id);
+
+        $instrument_name = $type === 'bond' ? 'облигации' : 'акции';
+
+        echo 'Заявка с идентификатором ' . $order_id . ' отправлена' . PHP_EOL;
+
+        TelegramBot::notifyTelegram(
+            $account->accountId,
+            'Инициирована покупка ' . $instrument_name . ' [[' . $instrument->getTicker() . ']] '
+                . static::escapeMarkdown($instrument->getName()) . ' по цене ' . QuotationHelper::toDecimal($price)
+        );
+
+        if ($mode === static::MODE_AUTO_BUY_SHARES) {
+            static::setForceRecalculateSharesTaskFlag($strategy_alias);
+        }
+    }
+
+    /**
+     * Отменяет заявку из реестра и выдерживает паузу перед проверкой средств.
+     *
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param array $order Запись о заявке из реестра
+     *
+     * @throws Exception
+     */
+    protected function cancelBuyOrder(TIAccount $account, array $order): void
+    {
+        $client = TIServices::apiClient($account->profile)->ordersServiceClient;
+        $request = (new CancelOrderRequest())
+            ->setAccountId($account->accountId)
+            ->setOrderId($order['order_id'])
+        ;
+
+        echo 'Cancel order: ' . $order['figi'] . ' (' . $order['order_id'] . ')' . PHP_EOL;
+
+        [, $status] = $client->CancelOrder($request)->wait();
+        static::processRequestStatus($status, true);
+
+        $this->waitForOrderSettlement();
+    }
+
+    /**
+     * Даёт брокеру время на обновление доступных средств после отмены или продажи.
+     */
+    protected function waitForOrderSettlement(): void
+    {
+        sleep(static::ORDER_SETTLEMENT_WAIT_SECONDS);
+    }
+
+    /**
      * Метод расчета соответствия акций портфеля и задания стратегии
      *
      * @param string $strategy_alias Алиас стратегии
@@ -1737,12 +1455,13 @@ class RebalanceController extends BaseController
     }
 
     /**
-     * Метод первичной подготовки данных об инструментах задания
+     * Подбирает доступные для покупки инструменты из задания.
      *
-     * @param TIAccount $account DTO кредов аккаунта
-     * @param array $buy_settings Настройки задания на покупку облигаций
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param string $type Тип инструмента, <code>bond</code> или <code>share</code>
+     * @param array<string, int> $buy_settings Целевое количество бумаг по тикерам
      *
-     * @return array Массив подготовленных данных
+     * @return array<string, array{instrument: Bond|Share, limit: int}> Инструменты и целевое количество бумаг по тикерам
      *
      * @throws InstrumentNotFoundException
      * @throws Exception
@@ -1753,7 +1472,7 @@ class RebalanceController extends BaseController
 
         echo 'Base task to buy bonds: ' . Log::logSerialize($buy_settings) . PHP_EOL;
 
-        $tasks_to_buy_bonds = [];
+        $tasks = [];
 
         foreach ($buy_settings as $ticker => $limit) {
             $instrument = null;
@@ -1782,356 +1501,295 @@ class RebalanceController extends BaseController
                 continue;
             }
 
-            $tasks_to_buy_bonds[$ticker] = [
+            $tasks[$ticker] = [
                 'instrument' => $instrument,
                 'limit' => $limit,
-                'prior' => false,
             ];
         }
 
-        return $tasks_to_buy_bonds;
+        return $tasks;
     }
 
     /**
-     * Метод подготовки заданий на покупку облигаций с проверкой цен и средств в наличии в портфеле
+     * Вычисляет остаток цели в лотах по фактическим позициям.
      *
-     * @param TIAccount $account DTO кредов аккаунта
-     * @param array $tasks_to_buy_bonds Предварительно подготовленное задание
-     * @param float|null $available_total_money Общее количество денег в портфеле
-     * @param float|null $available_portfolio_money Количество денег в портфеле без учета фонда денежных средств
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param string $type Тип инструмента
+     * @param array<string, array{instrument: Bond|Share, limit: int}> $tasks Целевые количества по инструментам
      *
-     * @return array
+     * @return array<string, array{instrument: Bond|Share, limit: int, remaining_lots: int}> Задания с положительным остатком в лотах
      *
-     * @throws ValidateException
-     * @throws Exception|Throwable
+     * @throws Throwable
      */
-    protected static function prepareBondTaskPrices(TIAccount $account, array $tasks_to_buy_bonds, ?float $available_total_money = null, ?float $available_portfolio_money = null): array
+    protected static function remainingBuyTasks(TIAccount $account, string $type, array $tasks): array
     {
-        $portfolio = TIServices::portfolio($account->profile);
+        $quantities = [];
 
-        foreach ($tasks_to_buy_bonds as $ticker => $task) {
-            /** @var Bond $task_instrument */
-            $task_instrument = $task['instrument'];
-
-            if (Yii::$app->cache->get('BOND_BUY_ENOUGH_' . $account->accountId . '_' . $task_instrument->getFigi())) {
-                echo 'PRICE CHECK ' . $ticker . ' -> Cache buy enough' . PHP_EOL;
-
-                unset($tasks_to_buy_bonds[$ticker]);
-            }
+        foreach (TIServices::portfolio($account->profile)->getPortfolioPositions($account->accountId) as $position) {
+            $quantities[$position->getFigi()] = QuotationHelper::toDecimal($position->getQuantity());
         }
 
-        if (empty($tasks_to_buy_bonds)) {
-            return [];
-        }
+        $cache_prefix = $type === 'bond' ? 'BOND_BUY_ENOUGH_' : 'SHARE_BUY_ENOUGH_';
 
-        $commission = static::COMMISSION;
+        foreach ($tasks as $ticker => $task) {
+            $instrument = $task['instrument'];
+            $figi = $instrument->getFigi();
+            $quantity = $quantities[$figi] ?? 0;
+            $target = (int) $task['limit'];
+            $lot_size = $instrument->getLot();
+            $remaining_lots = $lot_size > 0 ? (int) floor(($target - $quantity) / $lot_size) : 0;
 
-        /** @var PortfolioPosition[] $portfolio_positions */
-        $portfolio_positions = $portfolio->getPortfolioPositions($account->accountId);
+            if ($remaining_lots > 0) {
+                $tasks[$ticker]['remaining_lots'] = $remaining_lots;
 
-        foreach ($tasks_to_buy_bonds as $ticker => $task) {
-            echo 'PRICE CHECK ' . $ticker . ' -> ';
-
-            $not_found_in_portfolio = true;
-
-            foreach ($portfolio_positions as $position) {
-                try {
-                    /** @var Bond $task_instrument */
-                    $task_instrument = $task['instrument'];
-
-                    if ($task_instrument->getFigi() === $position->getFigi()) {
-                        $not_found_in_portfolio = false;
-
-                        $quantity = (int)QuotationHelper::toDecimal($position->getQuantity());
-
-                        if ($quantity >= $task['limit']) {
-                            unset($tasks_to_buy_bonds[$ticker]);
-
-                            Yii::$app->cache->set('BOND_BUY_ENOUGH_' . $account->accountId . '_' . $position->getFigi(), 1, 12 * 60 * 60);
-
-                            echo ' -> Buy enough. Cache set' . PHP_EOL;
-
-                            TelegramBot::notifyTelegram($account->accountId, 'Задача по покупке облигаций [[' . $task_instrument->getTicker() . ']] завершена. Куплены ' . $quantity . ' шт.');
-
-                            $not_found_in_portfolio = false;
-
-                            break;
-                        } else {
-                            $tasks_to_buy_bonds[$ticker]['limit'] -= $quantity;
-                        }
-
-                        $position_price = QuotationHelper::toDecimal($position->getCurrentPrice());
-
-                        $nkd = $task_instrument->getAciValue();
-
-                        if ($nkd) {
-                            $nkd_decimal = QuotationHelper::toDecimal($nkd);
-
-                            $position_price += $nkd_decimal;
-                        }
-
-                        $position_price = $position_price * (1 + $commission);
-
-                        if ($available_total_money && $position_price > $available_total_money) {
-                            unset($tasks_to_buy_bonds[$ticker]);
-
-                            echo 'Excluded, In portfolio, no money for (need ' . $position_price . ')' . PHP_EOL;
-                        } elseif ($available_portfolio_money && $position_price <= $available_portfolio_money) {
-                            $tasks_to_buy_bonds[$ticker]['prior'] = true;
-
-                            echo 'Prior, In portfolio' . PHP_EOL;
-                        } else {
-                            echo 'Not prior, but possible' . PHP_EOL;
-                        }
-                    }
-                } catch (Throwable $e) {
-                    unset($tasks_to_buy_bonds[$ticker]);
-
-                    echo 'Exception: ' . $e->getMessage() . PHP_EOL;
-                }
+                continue;
             }
 
-            if ($not_found_in_portfolio) {
-                $task_instrument = $task['instrument'] ?? null;
+            unset($tasks[$ticker]);
 
-                if (!$task_instrument) {
-                    echo 'Excluded, no instrument' . PHP_EOL;
+            if ($target > 0 && $quantity >= $target) {
+                $key = $cache_prefix . $account->accountId . '_' . $figi;
 
-                    continue;
-                }
-
-                $instrument_price = static::orderbookPrice($account, $task_instrument);
-
-                if (!$instrument_price) {
-                    unset($tasks_to_buy_bonds[$ticker]);
-
-                    echo 'Excluded, unknown price' . PHP_EOL;
-
-                    continue;
-                }
-
-                $position_price = QuotationHelper::toCurrency($instrument_price, $task_instrument) * (1 + $commission);
-
-                if ($available_total_money && $position_price > $available_total_money) {
-                    unset($tasks_to_buy_bonds[$ticker]);
-
-                    echo 'Excluded, Not in portfolio, no money for (need ' . $position_price . ')' . PHP_EOL;
-                } elseif ($available_portfolio_money && $position_price <= $available_portfolio_money) {
-                    $tasks_to_buy_bonds[$ticker]['prior'] = true;
-
-                    echo 'Prior, Not in portfolio' . PHP_EOL;
+                if (Yii::$app->cache->get($key) !== $target) {
+                    Yii::$app->cache->set($key, $target, 12 * 60 * 60);
+                    TelegramBot::notifyTelegram(
+                        $account->accountId,
+                        'Задача по покупке [[' . $ticker . ']] завершена. В портфеле ' . $quantity . ' шт.'
+                    );
                 }
             }
         }
 
-        return $tasks_to_buy_bonds;
+        return $tasks;
     }
 
     /**
-     * Метод подготовки заданий на покупку акций с проверкой цен и средств в наличии в портфеле
+     * Подбирает одну покупку, предпочитая инструменты, доступные за свободные рубли.
      *
-     * @param TIAccount $account DTO кредов аккаунта
-     * @param array $tasks_to_buy_shares Предварительно подготовленное задание
-     * @param float|null $available_total_money Общее количество денег в портфеле
-     * @param float|null $available_portfolio_money Количество денег в портфеле без учета фонда денежных средств
+     * Цена заявки указывается в валюте расчётов. Для облигаций котировка стакана переводится из пунктов.
      *
-     * @return array
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param array<string, array{instrument: Bond|Share, limit: int, remaining_lots: int}> $tasks Задания с остатком в лотах
+     * @param bool $economy_buy Признак покупки по лучшему bid плюс шаг цены
+     * @param float $cash Свободные рубли на счёте
+     * @param Etf|null $money_etf Денежный фонд
+     * @param float $etf_price Оценка стоимости одного пая фонда за вычетом комиссии
+     * @param float $etf_quantity Количество паёв в портфеле
      *
-     * @throws ValidateException
-     * @throws Exception|Throwable
+     * @return array{0: array{instrument: Bond|Share, price: Quotation, lots: int, etf_lots: int}|null, 1: bool} Покупка и признак нехватки средств
+     *
+     * @throws Throwable
      */
-    protected static function prepareSharesTaskPrices(TIAccount $account, array $tasks_to_buy_shares, ?float $available_total_money = null, ?float $available_portfolio_money = null): array
-    {
-        $portfolio = TIServices::portfolio($account->profile);
-
-        foreach ($tasks_to_buy_shares as $ticker => $task) {
-            /** @var Share $task_instrument */
-            $task_instrument = $task['instrument'];
-
-            if (Yii::$app->cache->get('SHARE_BUY_ENOUGH_' . $account->accountId . '_' . $task_instrument->getFigi())) {
-                echo 'PRICE CHECK ' . $ticker . ' -> Cache buy enough' . PHP_EOL;
-
-                unset($tasks_to_buy_shares[$ticker]);
-            }
-        }
-
-        if (empty($tasks_to_buy_shares)) {
-            return [];
-        }
-
-        $commission = static::COMMISSION;
-
-        /** @var PortfolioPosition[] $portfolio_positions */
-        $portfolio_positions = $portfolio->getPortfolioPositions($account->accountId);
-
-        foreach ($tasks_to_buy_shares as $ticker => $task) {
-            echo 'PRICE CHECK ' . $ticker . ' -> ';
-
-            $not_found_in_portfolio = true;
-
-            foreach ($portfolio_positions as $position) {
-                try {
-                    /** @var Share $task_instrument */
-                    $task_instrument = $task['instrument'];
-
-                    if ($task_instrument->getFigi() === $position->getFigi()) {
-                        $not_found_in_portfolio = false;
-
-                        $quantity = (int) QuotationHelper::toDecimal($position->getQuantity());
-
-                        if ($quantity >= $task['limit']) {
-                            unset($tasks_to_buy_shares[$ticker]);
-
-                            Yii::$app->cache->set('SHARE_BUY_ENOUGH_' . $account->accountId . '_' . $position->getFigi(), 1, 12 * 60 * 60);
-
-                            echo ' -> Buy enough. Cache set' . PHP_EOL;
-
-                            TelegramBot::notifyTelegram($account->accountId, 'Задача по покупке акции [[' . $task_instrument->getTicker() . ']] завершена. Куплены ' . $quantity . ' лотов.');
-
-                            $not_found_in_portfolio = false;
-
-                            break;
-                        } else {
-                            $tasks_to_buy_shares[$ticker]['limit'] -= $quantity;
-                        }
-
-                        $position_price = $task_instrument->getLot() * QuotationHelper::toDecimal($position->getCurrentPrice()) * (1 + $commission);
-
-                        if ($available_total_money && $position_price > $available_total_money) {
-                            unset($tasks_to_buy_shares[$ticker]);
-
-                            echo 'Excluded, In portfolio, no money for (need ' . $position_price . ')' . PHP_EOL;
-                        } elseif ($available_portfolio_money && $position_price <= $available_portfolio_money) {
-                            $tasks_to_buy_shares[$ticker]['prior'] = true;
-
-                            echo 'Prior, In portfolio' . PHP_EOL;
-                        } else {
-                            echo 'Not prior, but possible' . PHP_EOL;
-                        }
-                    }
-                } catch (Throwable $e) {
-                    unset($tasks_to_buy_shares[$ticker]);
-
-                    echo 'Exception: ' . $e->getMessage() . PHP_EOL;
-                }
-            }
-
-            if ($not_found_in_portfolio) {
-                $task_instrument = $task['instrument'] ?? null;
-
-                if (!$task_instrument) {
-                    echo 'Excluded, no instrument' . PHP_EOL;
-
-                    continue;
-                }
-
-                $instrument_price = static::orderbookPrice($account, $task_instrument);
-
-                if (!$instrument_price) {
-                    unset($tasks_to_buy_shares[$ticker]);
-
-                    echo 'Excluded, unknown price' . PHP_EOL;
-
-                    continue;
-                }
-
-                $instrument_lot_size = $task_instrument->getLot();
-
-                $position_price = $instrument_lot_size * QuotationHelper::toCurrency($instrument_price, $task_instrument) * (1 + $commission);
-
-                if ($available_total_money && $position_price > $available_total_money) {
-                    unset($tasks_to_buy_shares[$ticker]);
-
-                    echo 'Excluded, Not in portfolio, no money for (need ' . $position_price . ')' . PHP_EOL;
-                } elseif ($available_portfolio_money && $position_price <= $available_portfolio_money) {
-                    $tasks_to_buy_shares[$ticker]['prior'] = true;
-
-                    echo 'Prior, Not in portfolio' . PHP_EOL;
-                }
-            }
-        }
-
-        return $tasks_to_buy_shares;
-    }
-
-    /**
-     * Метод поиска активных заявок на покупку инструментов из списка задания
-     *
-     * @param TIAccount $account DTO кредов аккаунта
-     * @param array $tasks_to_buy_bonds Предварительно подготовленное задание
-     *
-     * @return array Список активных заявок
-     *
-     * @throws ValidateException
-     * @throws Exception
-     */
-    protected static function findTasksRelatedOrders(TIAccount $account, array $tasks_to_buy_bonds): array
-    {
-        $tinkoff_api = TIServices::apiClient($account->profile);
-
-        $tasks_related_orders = [];
-
-        echo 'Lets check current orders!' . PHP_EOL;
-
-        $order_request = new GetOrdersRequest();
-        $order_request->setAccountId($account->accountId);
-
-        /** @var GetOrdersResponse $response */
-        list($response, $status) = $tinkoff_api->ordersServiceClient->GetOrders($order_request)->wait();
-        static::processRequestStatus($status, true);
-
-        /** @var OrderState $order */
-        foreach ($response->getOrders() as $order) {
-            foreach ($tasks_to_buy_bonds as $ticker => $task) {
-                if ($order->getFigi() === $task['instrument']->getFigi()) {
-                    $order_id = $order->getOrderId();
-
-                    echo 'Found order "' . $order_id . '" for instrument ' . $task['instrument']->getTicker() . PHP_EOL;
-
-                    $tasks_related_orders[] = [
-                        'ticker' => $ticker,
-                        'order_id' => $order_id,
-                        'order' => $order,
-                    ];
-                }
-            }
-        }
-
-        return $tasks_related_orders;
-    }
-
-    /**
-     * Вычисление стоимости инструмента по стакану
-     *
-     * @param TIAccount $account DTO кредов аккаунта
-     * @param Bond|Share $target_instrument Целевой инструмент
-     * @param bool $force Флаг форсированной покупки
-     *
-     * @return Quotation|null Вычисленная цена или <code>null</code>, если покупка не возможна
-     *
-     * @throws ValidateException
-     * @throws Exception|Throwable
-     */
-    protected static function orderbookPrice(TIAccount $account, $target_instrument, bool $force = false): ?Quotation
+    protected static function findPurchase(
+        TIAccount $account,
+        array $tasks,
+        bool $economy_buy,
+        float $cash,
+        ?Etf $money_etf,
+        float $etf_price,
+        float $etf_quantity
+    ): array
     {
         $marketdata = TIServices::marketdata($account->profile);
+        $etf_lot_size = $money_etf?->getLot() ?: 1;
+        $etf_lot_proceeds = $etf_price * $etf_lot_size / (1.02 * (1 + static::COMMISSION));
+        $etf_lots_available = (int) floor($etf_quantity / $etf_lot_size);
+        $available_money = $cash + $etf_lots_available * $etf_lot_proceeds;
+        $needs_money = false;
+        $etf_purchase = null;
 
-        $top_prices = $marketdata->getOrderbookTopPrices($target_instrument);
+        shuffle($tasks);
 
-        $top_ask_price = $top_prices['ask'] ?? null;
-        $top_bid_price = $top_prices['bid'] ?? null;
+        foreach ($tasks as $task) {
+            $instrument = $task['instrument'];
+            $quotes = $marketdata->getOrderbookTopPrices($instrument, false);
+            $ask = $quotes['ask'] ?? null;
+            $bid = $quotes['bid'] ?? null;
+            $price_step = $instrument->getMinPriceIncrement();
 
-        if (!$top_ask_price || !$top_bid_price) {
-            echo 'Стакан пуст или биржа закрыта' . PHP_EOL;
+            if (!$ask || ($economy_buy && !$bid) || !$price_step || QuotationHelper::toInteger($price_step) <= 0) {
+                continue;
+            }
 
-            return null;
+            $quote = $economy_buy
+                ? QuotationHelper::toDecimal($bid) + QuotationHelper::toDecimal($price_step)
+                : $ask;
+            $unit_price = QuotationHelper::toCurrency($quote, $instrument);
+            $price = QuotationHelper::toQuotation($unit_price);
+
+            if ($unit_price <= 0 || !QuotationHelper::isPriceValid($price, $instrument)) {
+                continue;
+            }
+
+            $aci = $instrument instanceof Bond ? $instrument->getAciValue() : null;
+            $lot_cost = ($unit_price * (1 + static::COMMISSION) + ($aci ? QuotationHelper::toDecimal($aci) : 0))
+                * $instrument->getLot();
+
+            $buy_lots = min($task['remaining_lots'], (int) floor($available_money / $lot_cost));
+
+            if ($buy_lots <= 0) {
+                $needs_money = true;
+                continue;
+            }
+
+            $cash_shortfall = $buy_lots * $lot_cost - $cash;
+            $etf_lots = $cash_shortfall > 0 && $etf_lot_proceeds > 0
+                ? min($etf_lots_available, (int) ceil($cash_shortfall / $etf_lot_proceeds))
+                : 0;
+            $purchase = [
+                'instrument' => $instrument,
+                'price' => $price,
+                'lots' => $buy_lots,
+                'etf_lots' => $etf_lots,
+            ];
+
+            if ($cash >= $lot_cost) {
+                return [$purchase, false];
+            }
+
+            $etf_purchase ??= $purchase;
         }
 
-        if ($force) {
-            return $top_ask_price;
-        } else {
-            return $top_bid_price;
+        return [$etf_purchase, $needs_money];
+    }
+
+    /**
+     * Получает список активных заявок брокера по счёту.
+     *
+     * @param TIAccount $account Брокерский счёт стратегии
+     *
+     * @return OrderState[] Активные заявки по брокерскому счёту
+     *
+     * @throws Exception
+     */
+    protected static function getActiveOrders(TIAccount $account): array
+    {
+        $client = TIServices::apiClient($account->profile)->ordersServiceClient;
+        $request = (new GetOrdersRequest())->setAccountId($account->accountId);
+
+        /** @var GetOrdersResponse|null $response Ответ брокера со списком активных заявок */
+        [$response, $status] = $client->GetOrders($request)->wait();
+        static::processRequestStatus($status, true);
+
+        if (!$response) {
+            throw new Exception('GetOrders returned an empty response');
         }
+
+        return ArrayHelper::repeatedFieldToArray($response->getOrders());
+    }
+
+    /**
+     * Сохраняет принятую брокером заявку на покупку в Redis.
+     *
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param string $strategy_alias Алиас стратегии
+     * @param string $mode Ветка стратегии
+     * @param string $type Тип инструмента
+     * @param Bond|Share $instrument Инструмент заявки
+     * @param int $lots Количество выставленных лотов
+     * @param string $order_id Биржевой идентификатор
+     *
+     * @throws Exception
+     */
+    protected static function rememberBuyOrder(
+        TIAccount $account,
+        string $strategy_alias,
+        string $mode,
+        string $type,
+        Bond|Share $instrument,
+        int $lots,
+        string $order_id
+    ): void
+    {
+        $record = [
+            'account_id' => $account->accountId,
+            'strategy_alias' => $strategy_alias,
+            'mode' => $mode,
+            'instrument_type' => $type,
+            'figi' => $instrument->getFigi(),
+            'lots' => $lots,
+            'order_id' => $order_id,
+            'placed_at' => microtime(true),
+        ];
+
+        $registry_key = static::buyOrderRegistryKey($account, $strategy_alias);
+        $order_key = $registry_key . ':' . $order_id;
+        $index = Yii::$app->cache->get($registry_key) ?: [];
+        $index[$order_key] = $order_id;
+
+        // Индекс сохраняется первым, чтобы следующая итерация могла убрать запись при сбое записи заявки.
+        if (!Yii::$app->cache->set($registry_key, $index, static::ORDER_REGISTRY_TTL_SECONDS)
+            || !Yii::$app->cache->set($order_key, $record, static::ORDER_REGISTRY_TTL_SECONDS)) {
+            throw new Exception('Could not register accepted buy order ' . $order_id);
+        }
+    }
+
+    /**
+     * Удаляет из реестра отсутствующие в списке брокера заявки и сортирует оставшиеся по времени выставления.
+     *
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param string $strategy_alias Алиас стратегии
+     * @param OrderState[] $active_orders Активные заявки по счёту из GetOrders
+     *
+     * @return array Активные заявки стратегии от старых к новым
+     */
+    protected static function syncBuyOrderRegistry(TIAccount $account, string $strategy_alias, array $active_orders): array
+    {
+        $registry_key = static::buyOrderRegistryKey($account, $strategy_alias);
+        $index = Yii::$app->cache->get($registry_key) ?: [];
+
+        if (!$index) {
+            return [];
+        }
+
+        $active_ids = [];
+
+        foreach ($active_orders as $order) {
+            $active_ids[$order->getOrderId()] = true;
+        }
+
+        $registered_orders = [];
+        $remaining_index = [];
+        $index_ttl = 0;
+
+        foreach (Yii::$app->cache->multiGet(array_keys($index)) as $key => $record) {
+            $order_id = $index[$key];
+
+            if (isset($active_ids[$order_id]) && is_array($record)) {
+                $registered_orders[] = $record;
+                $remaining_index[$key] = $order_id;
+                $index_ttl = max($index_ttl, (int) ceil($record['placed_at'] + static::ORDER_REGISTRY_TTL_SECONDS - microtime(true)));
+            } else {
+                Yii::$app->cache->delete($key);
+            }
+        }
+
+        if ($remaining_index !== $index) {
+            if ($remaining_index) {
+                Yii::$app->cache->set($registry_key, $remaining_index, max(1, $index_ttl));
+            } else {
+                Yii::$app->cache->delete($registry_key);
+            }
+        }
+
+        usort($registered_orders, static function (array $left, array $right): int {
+            return [$left['placed_at'], $left['order_id']] <=> [$right['placed_at'], $right['order_id']];
+        });
+
+        return $registered_orders;
+    }
+
+    /**
+     * Возвращает ключ индекса заявок конкретной стратегии на брокерском счёте.
+     *
+     * @param TIAccount $account Брокерский счёт стратегии
+     * @param string $strategy_alias Алиас стратегии
+     *
+     * @return string Ключ кеша Redis
+     */
+    protected static function buyOrderRegistryKey(TIAccount $account, string $strategy_alias): string
+    {
+        return 'rebalance:buy-orders:' . $account->accountId . ':' . hash('sha256', $strategy_alias);
     }
 
     /**
