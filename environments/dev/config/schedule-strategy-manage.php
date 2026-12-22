@@ -15,8 +15,9 @@
  * @var omnilight\scheduling\Schedule $schedule
  * @var array $strategies
  */
+$manage_tasks = $strategies['manage'] ?? [];
 
-foreach ($strategies['manage'] ?? [] as $strategy_name => $task) {
+foreach ($manage_tasks as $strategy_name => $task) {
     if (!($task['active'] ?? false)) {
         continue;
     }

@@ -19,12 +19,12 @@ use Exception;
 class Log
 {
     /**
-     * @var bool Флаг, означающих, что в ходе вызова глобальные константы уже залоггированы
+     * @var bool|null Флаг, означающих, что в ходе вызова глобальные константы уже залоггированы
      */
     public static $is_global_constants_logged;
 
     /**
-     * @var int Номер записи лога в рамках исполнения API запроса
+     * @var int|null Номер записи лога в рамках исполнения API запроса
      */
     public static $log_row_number;
 

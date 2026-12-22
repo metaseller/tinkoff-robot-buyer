@@ -80,7 +80,7 @@ class NumbersHelper
         }
 
         if ($add_thousand_separator && $abs_value >= 1000) {
-            $value = number_format($value);
+            $value = number_format((float) $value);
         }
 
         return $value;

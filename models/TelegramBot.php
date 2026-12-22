@@ -32,10 +32,11 @@ class TelegramBot extends Model
      * @param string $account
      * @param bool $refresh Флаг необходимости обновить ранее полученный экземпляр клиента
      *
-     * @return array|null[] Массив вида
+     * @return array{TelegramBotApi, int|string}|array{null, null} Массив вида
      *  <pre>
-     *     [{@link TelegramBotApi} $client, (string) $chat_id]
+     *     [{@link TelegramBotApi} $client, (int|string) $chat_id]
      *  </pre>
+     *  или <code>[null, null]</code>, если бот для аккаунта не настроен
      *
      * @throws Exception
      */

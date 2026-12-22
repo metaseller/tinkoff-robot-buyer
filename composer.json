@@ -42,16 +42,17 @@
         "sonko-dmitry/yii2-telegram-bot-api": "^1.0"
     },
     "require-dev": {
-        "yiisoft/yii2-debug": "^2.1.28",
-        "yiisoft/yii2-gii": "^2.2.7",
-        "yiisoft/yii2-faker": "^2.0.5",
         "codeception/codeception": "^5.3.7",
-        "symfony/browser-kit": "^8.1",
+        "codeception/module-asserts": "^3.3",
         "codeception/module-filesystem": "^3.0",
         "codeception/module-yii2": "^2.0",
-        "codeception/module-asserts": "^3.3",
-        "phpstan/phpstan": "^2.3",
-        "phpunit/phpunit": "^13.0"
+        "mspirkov/yii2-phpstan": "^1.0",
+        "phpstan/phpstan": "^2.4",
+        "phpunit/phpunit": "^13.0",
+        "symfony/browser-kit": "^8.1",
+        "yiisoft/yii2-debug": "^2.1.28",
+        "yiisoft/yii2-faker": "^2.0.5",
+        "yiisoft/yii2-gii": "^2.2.7"
     },
     "config": {
         "process-timeout": 1800,

@@ -15,8 +15,9 @@
  * @var omnilight\scheduling\Schedule $schedule
  * @var array $strategies
  */
+$etf_tasks = $strategies['etf'] ?? [];
 
-foreach ($strategies['etf'] ?? [] as $task) {
+foreach ($etf_tasks as $task) {
     if (!($task['active'] ?? false)) {
         continue;
     }
