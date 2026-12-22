@@ -112,8 +112,8 @@ final class MigrationTest extends TestCase
 
     public function testSuccessfulGrpcStatus(): void
     {
+        $this->expectNotToPerformAssertions();
         OrderProbe::status((object) ['code' => 0]);
-        self::assertTrue(true);
     }
 
     public function testNullableDateHelpers(): void

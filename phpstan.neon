@@ -1,16 +1,90 @@
+includes:
+    - vendor/mspirkov/yii2-phpstan/extension.neon
+
 parameters:
-    level: 2
+    level: 5
+    treatPhpDocTypesAsCertain: false
     paths:
+        - assets
         - commands
         - components
+        - config
         - controllers
+        - environments
         - helpers
+        - mail
         - models
-        - assets
+        - tests
+        - views
         - widgets
     bootstrapFiles:
         - vendor/yiisoft/yii2/Yii.php
+    stubFiles:
+        - tools/phpstan/stubs/grpc.stub
+        - tools/phpstan/stubs/telegram-bot-api.stub
     excludePaths:
         analyse:
             - components/application/Application.php
     tmpDir: runtime/phpstan
+    mspirkovYii2:
+        enableAllRules: false
+        enableValidationRules: true
+        aliases:
+            '@app': .
+            '@webroot': web
+        applicationConfigs:
+            -
+                paths:
+                    - commands
+                    - components/console
+                    - models
+                files:
+                    - config/console.php
+            -
+                paths:
+                    - assets
+                    - components/web
+                    - controllers
+                    - views
+                    - widgets
+                files:
+                    - config/web.php
+            -
+                paths:
+                    - components
+                    - helpers
+                    - mail
+                files:
+                    - config/console.php
+            -
+                paths:
+                    - components
+                    - helpers
+                    - mail
+                files:
+                    - config/web.php
+        yiiAppTypes:
+            -
+                paths:
+                    - commands
+                    - components/console
+                    - models
+                    - tests
+                type: yii\console\Application
+                nullable: false
+            -
+                paths:
+                    - assets
+                    - components/web
+                    - controllers
+                    - views
+                    - widgets
+                type: yii\web\Application
+                nullable: false
+            -
+                paths:
+                    - components
+                    - helpers
+                    - mail
+                type: yii\console\Application|yii\web\Application
+                nullable: false

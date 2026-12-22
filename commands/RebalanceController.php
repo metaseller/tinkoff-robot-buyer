@@ -1360,7 +1360,7 @@ class RebalanceController extends BaseController
                 }
             }
 
-            $total_money = $total_data['total'] ?? 0;
+            $total_money = $total_data['total'];
 
             foreach ($total_data as $key => $value) {
                 $statistic[$key] = $total_money > 0 ? 100 * $value / $total_money : 0;
@@ -1536,7 +1536,7 @@ class RebalanceController extends BaseController
             $shares_task = [];
 
             foreach ($position_percentage_for_tasks as $ticker => $value) {
-                if (($value['target_lots_to_buy'] ?? 0) > 0) {
+                if ($value['target_lots_to_buy'] > 0) {
                     $shares_task[$ticker] = $value['target_quantity'];
                 }
             }
@@ -1696,7 +1696,7 @@ class RebalanceController extends BaseController
             $bonds_task = [];
 
             foreach ($positions_quantity as $ticker => $value) {
-                if (($value['target_quantity_to_buy'] ?? 0) > 0) {
+                if ($value['target_quantity_to_buy'] > 0) {
                     $bonds_task[$ticker] = $value['target_quantity'];
                 }
             }
@@ -2277,9 +2277,9 @@ function mb_sprintf($format, ...$args): string
 {
     $params = $args;
 
-    $callback = function ($length) use (&$params) {
+    $callback = function ($length) use (&$params): string {
         $value = array_shift($params);
-        return strlen($value) - mb_strlen($value) + $length[0];
+        return (string) (strlen($value) - mb_strlen($value) + $length[0]);
     };
 
     $format = preg_replace_callback('/(?<=%|%-)\d+(?=s)/', $callback, $format);

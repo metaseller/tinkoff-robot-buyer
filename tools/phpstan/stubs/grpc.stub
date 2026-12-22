@@ -1,0 +1,30 @@
+<?php
+
+namespace Google\Protobuf\Internal {
+    class Message
+    {
+    }
+}
+
+namespace Grpc {
+    abstract class AbstractCall
+    {
+    }
+
+    /**
+     * grpc/grpc объявляет параметр как несуществующий ByteBuffer, хотя write() сериализует
+     * protobuf-сообщение через serializeToString()
+     */
+    class BidiStreamingCall extends AbstractCall
+    {
+        /**
+         * @param \Google\Protobuf\Internal\Message $data
+         * @param array<string, mixed> $options
+         *
+         * @return void
+         */
+        public function write($data, array $options = [])
+        {
+        }
+    }
+}

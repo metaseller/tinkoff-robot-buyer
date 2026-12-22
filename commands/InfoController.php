@@ -349,6 +349,7 @@ class InfoController extends BaseController
             }
 
             if ($operations_to_notify) {
+                /** @var GetAccountsResponse $response */
                 list($response, $status) = $tinkoff_api->usersServiceClient->GetAccounts(new GetAccountsRequest())
                     ->wait()
                 ;
@@ -358,7 +359,6 @@ class InfoController extends BaseController
                 $account_name = '-';
 
                 /** @var Account $account_model */
-                /** @var GetAccountsResponse $response */
                 foreach ($response->getAccounts() as $account_model) {
                     if ($account_model->getId() === $account_id) {
                         $account_name = $account_model->getName();
@@ -480,7 +480,7 @@ class InfoController extends BaseController
                             $message .= 'Припарковано: ';
 
                             foreach ($portfolio_money_etf as $money_etf_ticker => $values) {
-                                $message .= ' `' . static::escapeMarkdown(NumbersHelper::printFloat($values['price'] ?? 0, 2) . ' rub [' . $money_etf_ticker . '] ' . ((int) $values['quantity'] ?? 0) . ' шт.') . '`' . PHP_EOL;
+                                $message .= ' `' . static::escapeMarkdown(NumbersHelper::printFloat($values['price'] ?? 0, 2) . ' rub [' . $money_etf_ticker . '] ' . ((int) ($values['quantity'] ?? 0)) . ' шт.') . '`' . PHP_EOL;
                             }
                         }
                     } catch (Throwable $e) {}
@@ -602,7 +602,7 @@ class InfoController extends BaseController
                     }
                 }
 
-                $bot_message .= DateTime::createFromFormat('!m', $month)
+                $bot_message .= DateTime::createFromFormat('!m', (string) $month)
                         ->format('F') . ' -> ' . $sum . ' руб.' . PHP_EOL;
             }
 

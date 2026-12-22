@@ -1,0 +1,14 @@
+<?php
+
+namespace TelegramBot\Api;
+
+/**
+ * telegram-bot/api описывает cURL-дескриптор как resource, но начиная с PHP 8 curl_init() возвращает CurlHandle
+ */
+class BotApi
+{
+    /**
+     * @var \CurlHandle
+     */
+    protected $curl;
+}
